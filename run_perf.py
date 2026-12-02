@@ -36,25 +36,15 @@ from inference_timing import TimeCalculationLLMInference
 from memory_estimation import estimate_memory
 
 # Cache handling policy for AstraSim integration.
-# Options: "NO_CACHE", "CACHE_READONLY", "CACHE_READWRITE" (spaces accepted).
-#
-# An inherited ``RAPID_ASTRA_CACHE_MODE`` WINS over the module default: every
-# caller that spawns run_perf.py as a subprocess (validation_helpers, the
-# equivalence runner, the sweep drivers) selects the mode through the
-# environment, and silently overriding it here is how a stale AstraSim result
-# cache survives a workload change (restructure BUG_LEDGER A1).
-cache_handling = "CACHE_READWRITE"
-_CACHE_MODES = ("NO_CACHE", "CACHE_READONLY", "CACHE_READWRITE")
-
-
-def _normalize_cache_mode(value, default):
-    normalized = str(value or "").strip().upper().replace(" ", "_")
-    return normalized if normalized in _CACHE_MODES else default
-
-
-os.environ["RAPID_ASTRA_CACHE_MODE"] = _normalize_cache_mode(
-    os.environ.get("RAPID_ASTRA_CACHE_MODE"),
-    _normalize_cache_mode(cache_handling, "CACHE_READWRITE"),
+# Options: "NO CACHE", "CACHE READONLY", "CACHE READWRITE"
+cache_handling = "NO_CACHE"
+_CACHE_MODE_MAP = {
+    "NO CACHE": "NO_CACHE",
+    "CACHE READONLY": "CACHE_READONLY",
+    "CACHE READWRITE": "CACHE_READWRITE",
+}
+os.environ["RAPID_ASTRA_CACHE_MODE"] = _CACHE_MODE_MAP.get(
+    cache_handling.strip().upper(), "CACHE_READWRITE"
 )
 
 # Default location for artifacts emitted by run_perf.
@@ -63,7 +53,12 @@ DEFAULT_OUTPUT_DIR = "output"
 # Global wall-clock timer: report total program runtime at exit
 _program_start_time = time.perf_counter()
 
-from program import _env_flag
+def _env_flag(name: str) -> bool:
+    value = os.environ.get(name)
+    if value is None:
+        return False
+    normalized = value.strip().lower()
+    return normalized not in {"", "0", "false", "no"}
 
 def _report_total_wall_time() -> None:
     try:
@@ -80,18 +75,6 @@ def parse_arguments():
     parser = argparse.ArgumentParser(description="Run performance analysis for GEMM (sanity) or LLM models.")
     parser.add_argument("--hardware_config", required=True, help="Path to the hardware configuration file.")
     parser.add_argument("--model_config", required=True, help="Path to the model configuration file.")
-    # Artifact root. ABSENT is the historical behaviour byte for byte: artifacts
-    # land in <repo>/output/<MODE>. Present, they land in <output_dir>/<MODE>,
-    # which is what lets concurrent runs (two pytest sessions, a DSE sweep) stop
-    # overwriting each other's run directory.
-    parser.add_argument(
-        "--output_dir",
-        default=None,
-        help=(
-            "Root directory for emitted artifacts (default: '%s'). The run "
-            "directory is <output_dir>/<MODE>." % DEFAULT_OUTPUT_DIR
-        ),
-    )
     return parser.parse_args()
 
 def get_mode_from_config(model_config_path):
@@ -104,7 +87,7 @@ def get_mode_from_config(model_config_path):
     if not model_param or "mode" not in model_param:
         raise ValueError("Error: 'mode' is not specified in the model configuration file under 'model_param'.")
     
-    return str(model_param["mode"]).strip().upper()
+    return model_param["mode"]
 
 
 def _validate_astrasim_dependencies(hw_config) -> None:
@@ -347,15 +330,6 @@ def _run_llm_inference(exp_hw_config, exp_model_config, exp_dir, mode):
         handle.write("\n".join(topology_lines))
         handle.write("\n")
 
-    # FWS-CIM spatial pipeline section (device_class: fws_cim only). calc_time
-    # stashes the lines because this function rewrites the results file above;
-    # absent attribute keeps every GPU run byte-identical.
-    fws_cim_lines = getattr(tc_inf, "fws_cim_report_lines", None)
-    if fws_cim_lines:
-        with open(output_path, "a") as handle:
-            handle.write("\n".join(fws_cim_lines))
-            handle.write("\n")
-
     extend_log(topology_lines, category="network")
     log_message("LLM inference results written to {}".format(output_path), category="results")
     warning_message = tc_inf.memory_capacity_warning()
@@ -367,7 +341,7 @@ if __name__ == "__main__":
     # Load configurations
     config_hardware_path = args.hardware_config
     config_model_path = args.model_config
-    output_dir = args.output_dir if args.output_dir else DEFAULT_OUTPUT_DIR
+    output_dir = DEFAULT_OUTPUT_DIR
 
     # Read mode from the model configuration file
     mode = get_mode_from_config(config_model_path)
@@ -377,7 +351,7 @@ if __name__ == "__main__":
         shutil.rmtree(exp_dir)
     os.makedirs(exp_dir, exist_ok=True)
 
-    if str(mode).upper() in {"LLM", "VIT"}:
+    if mode == "LLM":
         run_LLM(
             exp_hw_config_path=config_hardware_path,
             exp_model_config_path=config_model_path,

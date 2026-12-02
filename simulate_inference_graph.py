@@ -20,22 +20,19 @@ This module extends RAPID-LLM's LLM training simulation to support full inferenc
 workflows including both prefill and autoregressive decode phases.
 """
 
+import math
 import os
 import shutil
 from typing import Any, Callable, Dict, List, Tuple, Optional
 from dataclasses import dataclass
 
+from simulate_train_graph import Graph
 import llm_util
 from train_timing import LLMExecutionDispatcher
 
 @dataclass
 class InferenceConfig:
-    """Configuration for inference simulation parameters.
-
-    Decode steps re-derive all parallelism degrees from the fresh
-    ``TimeCalculationLLMInference`` instance, so this carrier holds only
-    the fields the decode driver actually reads.
-    """
+    """Configuration for inference simulation parameters."""
     batch_size: int
     seq_len: int  # prefill sequence length
     decode_len: int  # number of decode steps
@@ -44,10 +41,17 @@ class InferenceConfig:
     kv_heads: int
     intermediate_size: int
     vocab_size: int
-    use_moe: bool
+    num_layers: int
+    use_moe: bool 
     num_experts: int
     top_k: int
 
+    
+    moe_dp: int = 1  # inference expert pool expansion (used to size MoE routing group)
+    pp: int = 1  # layer parallel
+    tp: int = 1  # tensor parallel degree
+    cp: int = 1  # context parallel degree
+    tp_sp: bool = False  # sequence-parallel toggle
     # Decode sampling configuration
     sample_every: int = 32  # Sample every N decode steps
 
@@ -58,20 +62,16 @@ class DecodeSample:
     current_seq_len: int
     execution_time: float
     execution_energy: float
+    graph_root: Any
     kv_cache_tokens: int
 
 
-class DecodeGraph:
+class DecodeGraph(Graph):
     """
-    Sampled decode-phase driver.
+    Graph builder for autoregressive decode phase.
 
-    Handles step-by-step token generation with evolving sequence lengths and
-    KV-cache considerations. M7 note: this used to inherit the legacy
-    ``simulate_train_graph.Graph``, which served purely as an attribute
-    carrier for ``llm_util.process_decode_gemm_shapes`` — every attribute the
-    shared GEMM utilities read (``use_moe``/``moe_*``/attention geometry/
-    ``run_type``) is set directly in ``__init__`` now, and each sampled step
-    re-enters the Program-core dispatcher via ``prepare_decode_graphs``.
+    Extends the base Graph class to handle step-by-step token generation
+    with evolving sequence lengths and KV-cache considerations.
     """
 
     def __init__(
@@ -80,13 +80,17 @@ class DecodeGraph:
         hw_config,
         model_config,
         time_calc_cls: Callable[..., Any],
-        output_dir: Optional[str] = None,
+        use_moe,
+        num_experts,
+        top_k,
+        *args,
+        **kwargs,
     ):
+        super().__init__(*args, **kwargs)
         self.config = config
         self.hw_config = hw_config
         self.model_config = model_config
         self.time_calc_cls = time_calc_cls
-        self.output_dir = output_dir
         self._decode_sample_root: Optional[str] = None
         self.use_moe = config.use_moe
         self.num_experts = config.num_experts
@@ -95,22 +99,13 @@ class DecodeGraph:
         self.moe_num_experts = int(getattr(config, "num_experts", 1) or 1)
         self.moe_top_k = int(getattr(config, "top_k", 1) or 1)
         model_cfg = getattr(model_config, "model_config", None)
-        self.layer_mixers = getattr(model_cfg, "layer_mixers", (("attention",),))
         self.moe_intermediate_size = int(
             getattr(model_cfg, "moe_intermediate_size", getattr(config, "intermediate_size", 0))
         )
         self.n_shared_experts = int(getattr(model_cfg, "n_shared_experts", 0) or 0)
         self.head_dim = getattr(model_cfg, "head_dim", None)
-        attention_cfg = getattr(model_cfg, "attention", None)
-        self.attention_type = getattr(attention_cfg, "attention_type", "mha")
-        self.kv_lora_rank = getattr(attention_cfg, "kv_lora_rank", None)
-        self.q_lora_rank = getattr(attention_cfg, "q_lora_rank", None)
-        self.qk_nope_head_dim = getattr(attention_cfg, "qk_nope_head_dim", None)
-        self.qk_rope_head_dim = getattr(attention_cfg, "qk_rope_head_dim", None)
-        self.v_head_dim = getattr(attention_cfg, "v_head_dim", None)
-        self.run_type = str(getattr(model_cfg, "run_type", "inference")).lower()
 
-    def build_decode_graph(self) -> Tuple[float, float, List[DecodeSample]]:
+    def build_decode_graph(self) -> Tuple[float, List[DecodeSample]]:
         """
         Build decode phase using sample-based approach for efficiency.
 
@@ -118,7 +113,7 @@ class DecodeGraph:
         and integrate between sample points using linear interpolation.
 
         Returns:
-            Tuple of (total_decode_time, total_decode_energy, decode_samples)
+            Tuple of (total_decode_time, list_of_decode_samples)
         """
         # Determine decode steps we actually simulate
         sample_points = self._generate_sample_points()
@@ -153,7 +148,8 @@ class DecodeGraph:
                     current_seq_len=total_seq_len,
                     execution_time=sample_time,
                     execution_energy=sample_energy,
-                    kv_cache_tokens=total_seq_len if any("attention" in k for k in self.layer_mixers) else 0,
+                    graph_root=None,
+                    kv_cache_tokens=total_seq_len,
                 )
             )
 
@@ -177,6 +173,15 @@ class DecodeGraph:
         if last_step not in sample_points:
             sample_points.append(last_step)
 
+        # Sliding window: a local layer's cost stops growing once context reaches w, so the
+        # decode time has a knee there. Sample it so linear interpolation stays accurate.
+        attention_cfg = getattr(getattr(self.model_config, "model_config", None), "attention", None)
+        window = getattr(attention_cfg, "window", None)
+        if window is not None:
+            knee = int(window.size) - self.config.seq_len - 1  # step where context == w
+            if 0 < knee < self.config.decode_len and knee not in sample_points:
+                sample_points.append(knee)
+
         return sorted(sample_points)
 
     def _execute_decode_step(
@@ -185,10 +190,8 @@ class DecodeGraph:
         step_id: int,
         total_seq_len: int,
         gemm_shapes: Dict[str, Tuple[int, ...]],
-    ) -> Tuple[float, float]:
-        """Execute decode step using appropriate RAPID-LLM execution mode.
-
-        Returns ``(execution_time, execution_energy)``."""
+    ) -> float:
+        """Execute decode step using appropriate RAPID-LLM execution mode."""
 
         if not self.hw_config or not self.model_config:
             raise RuntimeError("Hardware config and model config are required for decode step execution.")
@@ -199,7 +202,7 @@ class DecodeGraph:
             hw_config=self.hw_config,
             model_config=self.model_config,
             mode="LLM",
-            output_dir=self.output_dir,
+            output_dir="./output/LLM/",
         )
 
         base_dir = temp_time_calc.output_dir.rstrip(os.sep)
@@ -224,9 +227,32 @@ class DecodeGraph:
             total_seq_len=total_seq_len,
             gemm_shapes=gemm_shapes,
         )
-        workload, _ = execution_graphs
+        (
+            pipeline_graph,
+            pipeline_root,
+            _,
+            _,
+            transformer_graph,
+            transformer_forward_root,
+            transformer_backward_root,
+            moe_transformer_graph,
+            moe_transformer_forward_root,
+            moe_transformer_backward_root,
+            interconnect_params,
+        ) = execution_graphs
 
-        dispatcher = LLMExecutionDispatcher(temp_time_calc, workload)
+        dispatcher = LLMExecutionDispatcher(
+            time_calc=temp_time_calc,
+            pipeline_graph=pipeline_graph,
+            pipeline_root=pipeline_root,
+            interconnect_params=interconnect_params,
+            transformer_graph=transformer_graph,
+            transformer_forward_root=transformer_forward_root,
+            transformer_backward_root=transformer_backward_root,
+            moe_transformer_graph=moe_transformer_graph,
+            moe_transformer_forward_root=moe_transformer_forward_root,
+            moe_transformer_backward_root=moe_transformer_backward_root,
+        )
 
         result = dispatcher.run(temp_time_calc.execution_mode)
         if sample_dir:
@@ -242,13 +268,12 @@ class DecodeGraph:
             )
         return result.total_time, energy
 
-    def _integrate_decode_samples(self, samples: List[DecodeSample]) -> Tuple[float, float]:
+    def _integrate_decode_samples(self, samples: List[DecodeSample]) -> float:
         """
         Integrate execution times between sample points using linear interpolation.
 
         Since attention cost grows linearly, we can use trapezoid rule integration
-        to get accurate total time from sparse samples. Returns
-        ``(total_time, total_energy)``.
+        to get accurate total time from sparse samples.
         """
         if not samples:
             raise ValueError("No decode samples available for integration")
@@ -326,32 +351,45 @@ class InferenceEngine:
         model_config=None,
         *,
         time_calc_cls: Optional[Callable[..., Any]] = None,
-        output_dir: Optional[str] = None,
     ):
         self.config = config
         self.hw_config = hw_config
         self.model_config = model_config
+        self.prefill_graph: Optional[Graph] = None
         self.decode_graph: Optional[DecodeGraph] = None
         self.time_calc_cls = time_calc_cls
-        self.output_dir = output_dir
 
 
-    def _build_decode_graph(self) -> Tuple[float, float, List[DecodeSample]]:
+    def _build_decode_graph(self) -> Tuple[float, List[DecodeSample]]:
         """
         Build decode phase using sample-based approach with proper RAPID-LLM integration.
 
         Returns:
-            Tuple of (total_decode_time, total_decode_energy, decode_samples)
+            Tuple of (total_decode_time, decode_samples)
         """
         if self.time_calc_cls is None:
             raise RuntimeError("InferenceEngine requires time_calc_cls for decode graph building.")
 
         self.decode_graph = DecodeGraph(
             config=self.config,
+            mode="inference",
+            dp=1,
+            pp=self.config.pp,
+            tp=self.config.tp,
+            cp=self.config.cp,
+            ep=self.config.moe_dp,
+            comp_times={},
+            comm_metadata={},
+            misc_metadata={
+                "sequence_parallel": self.config.tp_sp,
+            },
             hw_config=self.hw_config,
             model_config=self.model_config,
             time_calc_cls=self.time_calc_cls,
-            output_dir=self.output_dir,
+            use_moe=self.config.use_moe,
+            num_experts=self.config.num_experts,
+            top_k=self.config.top_k,
         )
 
         return self.decode_graph.build_decode_graph()
+    

@@ -15,22 +15,30 @@
 
 import math
 import os
+import json
 import warnings
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Dict, Tuple, Optional, List, Sequence
+from typing import Any, Dict, Tuple, Optional, List, Mapping, Sequence, Set
 from collections.abc import Mapping as MappingABC, Sequence as SequenceABC
-from llm_execution import ExecutionMode, LLMExecutionDispatcher
-from program import _env_flag
-from program.block import BlockTemplate
-from program.workload import BlockTemplates, OverlapSpec, WorkloadSpec
+import simulate_train_graph as llm_simulation
+from llm_execution import ExecutionMode, LLMExecutionDispatcher, apply_overlap_transforms
+from simulate_train_graph import Graph
 import llm_util
 from memory_estimation import MemoryEstimator
 from base_timing import TimeCalculation
+from itertools import zip_longest  # for element-wise aggregation of memory access lists
 from timing_model import CollectiveType, CommSpec, DirectionTiming, OperationTiming, OperationGroup
 import yaml
 
+def _env_flag(name: str) -> bool:
+    value = os.environ.get(name)
+    if value is None:
+        return False
+    normalized = value.strip().lower()
+    return normalized not in {"", "0", "false", "no"}
 
+    
 class ParallelismMode(Enum):
     TENSOR = "tensor"
     TENSOR_SEQUENCE = "tensor_sequence"
@@ -201,7 +209,6 @@ MOE_COMMUNICATION_RULES: Dict[
 class GemmType(Enum):
     ATTENTION_SCORE = "attention_score"
     ATTENTION_OUTPUT = "attention_output"
-    MLA_DOWN_PROJ = "mla_down_proj"
     QKV = "qkv"
     OUT_PROJ = "out_proj"
     FFN1 = "ffn1"
@@ -224,49 +231,6 @@ class GemmShardSpec:
 
     def output_elements(self) -> int:
         return int(self.shard_batch * self.shard_m * self.shard_n)
-
-
-@dataclass(frozen=True)
-class MoEImbalanceProfile:
-    """Effective MoE load factors under the one-hot-expert approximation.
-
-    Assumptions:
-    - exactly one routed expert is hotter than the balanced average
-    - the remaining routed experts share the leftover tokens uniformly
-    - the first rank in the routing group owns the hot expert, so its total
-      local routed load is the worst-case rank load that sets MoE latency
-    """
-
-    hot_expert_factor: float
-    cold_expert_factor: float
-    hot_rank_factor: float
-    total_experts: int
-    experts_per_rank: int
-
-
-@dataclass(frozen=True)
-class MoECommDecomposition:
-    """First-order MoE communication decomposition under one-hot-expert skew.
-
-    `total_bytes` is the physically conserved routed activation volume for the
-    MoE dispatch/combine step. We approximate skew by splitting that volume into:
-
-    - a reduced symmetric all-to-all sized by the cold-rank factor
-    - a residual hot-path p2p transfer, evenly partitioned across remote senders
-
-    This is still not congestion aware, but it preserves total byte volume while
-    separating the balanced exchange from the hot-rank completion penalty.
-    """
-
-    total_bytes: int
-    base_all_to_all_bytes: int
-    residual_total_bytes: int
-    residual_per_sender_bytes: int
-    residual_sender_count: int
-    routing_group: int
-    routing_mode: str
-    hot_rank_factor: float
-    cold_rank_factor: float
 
 
 class TimeCalculationLLM(TimeCalculation):
@@ -294,50 +258,32 @@ class TimeCalculationLLM(TimeCalculation):
         self._debug_memory = _env_flag("RAPID_DEBUG_MEMORY")
         self._memory_breakdown_debug = None
         self.execution_mode = execution_mode
+        self.pipeline_style_recompute = bool(self.full_recomputation)
 
         self.model_type = self.model.model_type
         self.tied_embeddings = getattr(self.model, "tied_embeddings", True)
-        self.disable_embedding_unembedding = bool(
-            getattr(self.model, "disable_embedding_unembedding", False)
-        )
-        self.disable_kv_cache = (str(getattr(self, "mode", "")).upper() == "VIT"
-            or (self._device_class != "fws_cim" and not any("attention" in k for k in self.layer_mixers)))
 
-        if self.disable_kv_cache and self.execution_mode == ExecutionMode.FULL_ASTRASIM_FLATTENED:
-            raise ValueError(
-                "ViT inference does not support execution_backend.astra.mode='full_astrasim_flattened'."
-            )
-
-        #: Whether ``calc_time_llm`` also runs the memory pass. Default True =
-        #: today's behavior. It is a separate OUTPUT, not a step of the timing
-        #: computation, and in the PIPELINE-emitting modes it dominates wall clock
-        #: because the replay needs a FLAT program nothing else built.
-        #:
-        #: Declared in the hardware YAML: ``sw_param.estimate_memory: false``.
-        #: (The first wiring read ``self.sw_config``, an attribute that does
-        #: not exist on this object — the config lives on ``hw_config`` — so
-        #: the getattr chain ALWAYS answered the default and the lever was
-        #: API-only. Fixed 2026-08-02.)
-        self.estimate_memory = bool(
-            getattr(hw_config.sw_config, "estimate_memory", True)
-        )
-        #: Opt-in build-time graph validation; the env var wins so a failing
-        #: run can be re-diagnosed without editing the YAML.
-        self.validate_graph = bool(
-            getattr(hw_config.sw_config, "validate_graph", False)
-        ) or _env_flag("RAPID_VALIDATE_GRAPH")
         self.memory_capacity_exceeded = False
         self.memory_capacity_violation_gb = 0.0
         self.zero3_ephemeral_peak_bytes = 0.0
-        #: The typed workload the dispatcher consumes (P5: L0's
-        #: ``program.workload.WorkloadSpec``, which replaced the
-        #: ``ScheduleInputs`` carrier) and its non-final grad-accum twin.
-        self.workload: Optional[WorkloadSpec] = None
-        self.workload_no_dp: Optional[WorkloadSpec] = None
+        self.pipeline_graph: Optional[Graph] = None
+        self.pipeline_root: Optional[Any] = None
         self.pipeline_interconnect: Optional[Dict[str, Tuple[float, float]]] = None
-        #: BLOCK template bundle: the dense/MoE ``BlockTemplate``s plus their
-        #: per-template comm tables.
-        self.transformer_blocks: Optional[BlockTemplates] = None
+        self.transformer_graph: Optional[Graph] = None
+        self.transformer_forward_root: Optional[Any] = None
+        self.transformer_backward_root: Optional[Any] = None
+        self.transformer_graph_moe: Optional[Graph] = None
+        self.transformer_forward_root_moe: Optional[Any] = None
+        self.transformer_backward_root_moe: Optional[Any] = None
+        self.transformer_graph_local: Optional[Graph] = None  # sliding-window (local) layer variant
+        self.transformer_forward_root_local: Optional[Any] = None
+        self.transformer_backward_root_local: Optional[Any] = None
+        self.transformer_graph_no_dp: Optional[Graph] = None
+        self.transformer_forward_root_no_dp: Optional[Any] = None
+        self.transformer_backward_root_no_dp: Optional[Any] = None
+        self.transformer_graph_moe_no_dp: Optional[Graph] = None
+        self.transformer_forward_root_moe_no_dp: Optional[Any] = None
+        self.transformer_backward_root_moe_no_dp: Optional[Any] = None
         self.transformer_analytical_time_forward: Optional[float] = None
         self.transformer_analytical_time_backward: Optional[float] = None
         self.transformer_analytical_time_backward_combined: Optional[float] = None
@@ -349,45 +295,23 @@ class TimeCalculationLLM(TimeCalculation):
         self.transformer_astrasim_per_rank_backward: Optional[List[float]] = None
         self.transformer_astrasim_per_rank_forward_moe: Optional[List[float]] = None
         self.transformer_astrasim_per_rank_backward_moe: Optional[List[float]] = None
+        self.pipeline_astrasim_time: Optional[float] = None
+        self.pipeline_astrasim_per_rank: Optional[List[float]] = None
+        self.pipeline_graph_no_dp: Optional[Graph] = None
+        self.pipeline_root_no_dp: Optional[Any] = None
 
     def _sequence_parallel_degree(self) -> int:
-        """How many ranks one SEQUENCE is split across, for the memory census.
-
-            1      no sequence sharding
-            tp     tp-sp on, no context parallelism
-            cp     context parallelism on, tp-sp off
-            tp*cp  BOTH shard the sequence
-
-        **This is deliberately NOT ``Placement.activation_shard_size()``**, and
-        the difference is a documented modeling position, not a bug — see
-        ``tests/test_activation_sharding_contract.py``, which pins the full
-        divergence map cell by cell.
-
-        The short version: this function answers "how much of the residual is
-        RESIDENT on this device", while ``activation_shard_size`` answers "how
-        much of it CROSSES a pipeline boundary". Under plain TP those genuinely
-        differ — the device holds a replicated copy but Megatron's
-        ``--scatter-gather-tensors-in-pipeline`` splits it across the TP group
-        for the p2p send, so residency is ``/cp`` while transport is ``/(tp*cp)``
-        (BUG_LEDGER 10c, tp/cp half, resolved CORRECT with the code unchanged).
-
-        **The multiplication is the A6-class fix for the one cell that was a
-        gap rather than a position** (BUG_LEDGER "two memory models"): at
-        ``tp_sp and tp > 1 and cp > 1`` the residual is sequence-sharded on BOTH
-        axes — sp splits it across the TP group and cp splits the sequence
-        again — but the old ``elif`` chain could name only one axis and returned
-        ``cp``, over-reporting resident activation memory by exactly ``tp``.
-        Nothing chose that: it was a fall-through, and it contradicted the
-        transport leg, which has always multiplied both (``tp*cp`` at that same
-        cell). Written as a product, the four cases above are one rule and a
-        third sequence-sharding axis is one more ``if``.
+        """Return tensor-parallel degree used for sequence-parallel collectives.
+            return 1 if no sequence parallelism is used.
+            return tp if tp-sp is True and no context parallelism is used
+            return cp if context parallelism is used
         """
-        degree = 1
-        if self.tp_sp and self.tp > 1:  # sp splits the residual across the TP group
-            degree *= self.tp
-        if self.cp > 1:  # context parallelism splits the sequence again
-            degree *= self.cp
-        return degree
+        if self.tp_sp and self.cp == 1: #tensor parallelism only
+            return self.tp
+        elif self.cp > 1: #context parallelism or cp-tp hybrid parallelism
+            return self.cp
+        else: 
+            return 1
 
     def get_parallelism_mode(self):
         if self.tp_sp and self.tp > 1 and self.cp == 1:
@@ -458,242 +382,15 @@ class TimeCalculationLLM(TimeCalculation):
             return max(1, int(self.tp) * int(self.ep))
         return max(1, int(self.ep))
 
-    def _moe_local_share_divisor(self) -> int:
-        """Number of ranks sharing one owner's dispatched routed tokens.
-
-        In training every EP rank owns a distinct microbatch: with balanced
-        routing each rank receives as many routed tokens as it dispatches
-        (tokens_owner * top_k), because the other ep-1 ranks' dispatches fill
-        in what this rank sends away. The local expert workload is therefore
-        the full per-rank dispatch and no division applies. In inference the
-        pooled tp * moe_dp group serves the *same* owner tokens, so the
-        dispatched work is split across the pool.
-        """
-        run_type = str(getattr(getattr(self, "model", None), "run_type", "training")).lower()
-        if run_type == "inference":
-            return max(1, self._moe_routing_group())
-        return 1
-
     def _moe_allow_padding(self) -> bool:
         run_type = str(getattr(getattr(self, "model", None), "run_type", "training")).lower()
         return run_type == "inference"
 
-    def _moe_expert_imbalance_factor(self) -> float:
-        factor = float(getattr(self, "expert_imbalance_factor", 1.0) or 1.0)
-        if factor < 1.0:
-            raise ValueError(
-                "MoE expert_imbalance_factor must be >= 1.0. "
-                "Use 1.0 to preserve the current perfectly balanced MoE behavior; "
-                "values > 1.0 model one routed expert as hotter than the balanced average expert load."
-            )
-        return factor
-
-    def _moe_imbalance_profile(self, experts_per_rank: int) -> MoEImbalanceProfile:
-        """Return hot/cold expert factors and the implied hot-rank load factor.
-
-        This keeps a single global assumption for all MoE layers:
-        one routed expert is hot, the remaining routed experts are uniformly
-        colder, and the first routing rank owns that hot expert.
-        """
-
-        experts_per_rank = max(1, int(experts_per_rank))
-        total_experts = max(1, int(self.moe_num_experts))
-        hot_expert_factor = self._moe_expert_imbalance_factor()
-        if hot_expert_factor <= 1.0 or total_experts <= 1:
-            return MoEImbalanceProfile(
-                hot_expert_factor=1.0,
-                cold_expert_factor=1.0,
-                hot_rank_factor=1.0,
-                total_experts=total_experts,
-                experts_per_rank=experts_per_rank,
-            )
-        if hot_expert_factor > float(total_experts):
-            raise ValueError(
-                "MoE expert_imbalance_factor cannot exceed moe_num_experts under the "
-                "one-hot-expert assumption. The simulator models one routed expert as hot "
-                "and the remaining routed experts as uniformly colder. "
-                f"expert_imbalance_factor={hot_expert_factor}, moe_num_experts={total_experts}."
-            )
-        cold_expert_factor = (float(total_experts) - hot_expert_factor) / float(total_experts - 1)
-        hot_rank_factor = (
-            hot_expert_factor + float(max(0, experts_per_rank - 1)) * cold_expert_factor
-        ) / float(experts_per_rank)
-        return MoEImbalanceProfile(
-            hot_expert_factor=hot_expert_factor,
-            cold_expert_factor=cold_expert_factor,
-            hot_rank_factor=hot_rank_factor,
-            total_experts=total_experts,
-            experts_per_rank=experts_per_rank,
-        )
-
-    def _moe_comm_routing_mode(self) -> str:
-        run_type = str(getattr(getattr(self, "model", None), "run_type", "training")).lower()
-        if run_type == "inference":
-            return "tp_ep"
-        return "ep"
-
-    def _moe_comm_decomposition(self, total_bytes: int, experts_per_rank: int) -> MoECommDecomposition:
-        total_bytes = int(math.ceil(float(total_bytes or 0.0)))
-        routing_group = max(1, int(self._moe_routing_group()))
-        routing_mode = self._moe_comm_routing_mode()
-        profile = self._moe_imbalance_profile(experts_per_rank)
-        cold_rank_factor = float(profile.cold_expert_factor)
-        hot_rank_factor = float(profile.hot_rank_factor)
-        if total_bytes <= 0:
-            return MoECommDecomposition(
-                total_bytes=0,
-                base_all_to_all_bytes=0,
-                residual_total_bytes=0,
-                residual_per_sender_bytes=0,
-                residual_sender_count=max(0, routing_group - 1),
-                routing_group=routing_group,
-                routing_mode=routing_mode,
-                hot_rank_factor=hot_rank_factor,
-                cold_rank_factor=cold_rank_factor,
-            )
-        if routing_group <= 1 or profile.hot_expert_factor <= 1.0:
-            return MoECommDecomposition(
-                total_bytes=total_bytes,
-                base_all_to_all_bytes=total_bytes,
-                residual_total_bytes=0,
-                residual_per_sender_bytes=0,
-                residual_sender_count=max(0, routing_group - 1),
-                routing_group=routing_group,
-                routing_mode=routing_mode,
-                hot_rank_factor=1.0,
-                cold_rank_factor=1.0,
-            )
-
-        base_all_to_all_bytes = int(math.floor(float(total_bytes) * max(0.0, min(1.0, cold_rank_factor))))
-        base_all_to_all_bytes = max(0, min(total_bytes, base_all_to_all_bytes))
-        residual_total_bytes = max(0, total_bytes - base_all_to_all_bytes)
-        residual_sender_count = max(1, routing_group - 1) if residual_total_bytes > 0 else max(0, routing_group - 1)
-        residual_per_sender_bytes = (
-            int(math.ceil(float(residual_total_bytes) / float(residual_sender_count)))
-            if residual_total_bytes > 0 and residual_sender_count > 0
-            else 0
-        )
-        return MoECommDecomposition(
-            total_bytes=total_bytes,
-            base_all_to_all_bytes=base_all_to_all_bytes,
-            residual_total_bytes=residual_total_bytes,
-            residual_per_sender_bytes=residual_per_sender_bytes,
-            residual_sender_count=residual_sender_count,
-            routing_group=routing_group,
-            routing_mode=routing_mode,
-            hot_rank_factor=hot_rank_factor,
-            cold_rank_factor=cold_rank_factor,
-        )
-
-    def _moe_comm_time(
-        self,
-        decomposition: MoECommDecomposition,
-        *,
-        debug_label: str,
-        axis: Optional[str],
-    ) -> float:
-        base_time = 0.0
-        if decomposition.base_all_to_all_bytes > 0 and decomposition.routing_group > 1:
-            base_time = self.network_model.collective(
-                kind=ALL_TO_ALL,
-                size_bytes=decomposition.base_all_to_all_bytes,
-                participants=decomposition.routing_group,
-                ib=self.links["ep"].bandwidth,
-                ll=self.links["ep"].latency,
-                local_bytes=0,
-                debug_label=f"{debug_label}_base_all_to_all",
-                axis=axis,
-            )
-        residual_time = 0.0
-        if decomposition.residual_per_sender_bytes > 0:
-            residual_time = self.network_model.collective(
-                kind=PIPELINE,
-                size_bytes=decomposition.residual_per_sender_bytes,
-                participants=2,
-                ib=self.links["ep"].bandwidth,
-                ll=self.links["ep"].latency,
-                local_bytes=0,
-                debug_label=f"{debug_label}_residual_p2p",
-                axis=None,
-            )
-        return max(base_time, residual_time)
-
-    def _make_moe_comm_specs(
-        self,
-        op_name: str,
-        direction: str,
-        total_bytes: float,
-    ) -> Tuple[CommSpec, ...]:
-        decomposition = self._moe_comm_decomposition(total_bytes, self.experts_per_gpu)
-        if decomposition.total_bytes <= 0:
-            return ()
-        parallel_group = f"{op_name}_{direction}_moe_parallel_group"
-        specs: List[CommSpec] = []
-        if decomposition.base_all_to_all_bytes > 0 and decomposition.routing_group > 1:
-            specs.append(
-                CommSpec(
-                    name=f"{op_name}_{direction}_base_all_to_all",
-                    kind=ALL_TO_ALL,
-                    size_bytes=decomposition.base_all_to_all_bytes,
-                    participants=decomposition.routing_group,
-                    interconnect="ep",
-                    extra={
-                        "placement": "post",
-                        "parallel_group": parallel_group,
-                        "moe_component": "base_all_to_all",
-                        "moe_routing_mode": decomposition.routing_mode,
-                    },
-                )
-            )
-        if decomposition.residual_per_sender_bytes > 0:
-            specs.append(
-                CommSpec(
-                    name=f"{op_name}_{direction}_residual_p2p",
-                    kind=PIPELINE,
-                    size_bytes=decomposition.residual_per_sender_bytes,
-                    participants=2,
-                    interconnect="ep",
-                    extra={
-                        "placement": "post",
-                        "parallel_group": parallel_group,
-                        "moe_component": "residual_p2p",
-                        "moe_routing_mode": decomposition.routing_mode,
-                    },
-                )
-            )
-        return tuple(specs)
-
-    def _moe_apply_expert_imbalance(self, tokens_local: int, experts_per_rank: int) -> int:
-        """Inflate balanced local routed tokens into the hot-rank effective load.
-
-        The returned value is still a scalar local-token count because the
-        communication and activation-memory models do not carry a per-expert
-        traffic matrix. The value is therefore the effective worst-case rank
-        load implied by the one-hot-expert approximation.
-        """
-
-        tokens_local = int(tokens_local)
-        experts_per_rank = max(1, int(experts_per_rank))
-        profile = self._moe_imbalance_profile(experts_per_rank)
-        if profile.hot_expert_factor <= 1.0 or tokens_local <= 0:
-            return tokens_local
-        tokens_per_expert = int(tokens_local // experts_per_rank)
-        if tokens_per_expert <= 0:
-            return tokens_local
-        hot_tokens = max(tokens_per_expert, int(math.ceil(float(tokens_per_expert) * profile.hot_expert_factor)))
-        cold_tokens = max(0, int(math.floor(float(tokens_per_expert) * profile.cold_expert_factor)))
-        inflated_tokens = hot_tokens + cold_tokens * max(0, experts_per_rank - 1)
-        return max(tokens_local, inflated_tokens)
-
     def _moe_tokens_local(self, tokens_dispatched: int) -> int:
-        share_divisor = self._moe_local_share_divisor()
-        tokens_local = int(math.ceil(float(tokens_dispatched) / float(max(1, share_divisor))))
-        experts_per_rank = self.experts_per_gpu
-        if experts_per_rank > 0:
-            return self._moe_apply_expert_imbalance(tokens_local, experts_per_rank)
-        return tokens_local
+        moe_group = self._moe_routing_group()
+        return int(math.ceil(float(tokens_dispatched) / float(max(1, moe_group))))
 
-    def _moe_balanced_routed_tokens_per_expert(
+    def _moe_routed_tokens_per_expert(
         self,
         batch_size: int,
         seq_len: int,
@@ -702,20 +399,20 @@ class TimeCalculationLLM(TimeCalculation):
     ) -> Tuple[int, int, int, int, int]:
         tokens_owner = self._moe_tokens_owner(batch_size, seq_len)
         tokens_dispatched = self._moe_tokens_dispatched(tokens_owner)
-        share_divisor = self._moe_local_share_divisor()
-        if share_divisor <= 0:
-            share_divisor = 1
+        moe_group = self._moe_routing_group()
+        if moe_group <= 0:
+            moe_group = 1
         if allow_padding:
-            tokens_dispatched = int(math.ceil(float(tokens_dispatched) / float(share_divisor)) * share_divisor)
+            tokens_dispatched = int(math.ceil(float(tokens_dispatched) / float(moe_group)) * moe_group)
         else:
-            if tokens_dispatched % share_divisor != 0:
+            if tokens_dispatched % moe_group != 0:
                 raise ValueError(
                     "MoE routed tokens must divide evenly across the MoE routing group for batched expert GEMMs. "
-                    f"tokens_dispatched={tokens_dispatched}, share_divisor={share_divisor}, "
+                    f"tokens_dispatched={tokens_dispatched}, moe_group={moe_group}, "
                     f"tp={self.tp}, ep={self.ep}, tokens_owner={tokens_owner}, "
                     f"batch_size={batch_size}, seq_len={seq_len}, top_k={self.moe_top_k}, cp={self.cp}."
                 )
-        tokens_local = tokens_dispatched // share_divisor
+        tokens_local = tokens_dispatched // moe_group
         experts_per_rank = self.experts_per_gpu
         if experts_per_rank <= 0:
             raise ValueError(
@@ -728,88 +425,18 @@ class TimeCalculationLLM(TimeCalculation):
                 tokens_local = int(
                     math.ceil(float(tokens_local) / float(experts_per_rank)) * experts_per_rank
                 )
-                tokens_dispatched = tokens_local * share_divisor
+                tokens_dispatched = tokens_local * moe_group
         else:
             if tokens_local % experts_per_rank != 0:
                 raise ValueError(
                     "MoE routed tokens per rank must divide evenly across experts for batched expert GEMMs. "
                     f"tokens_local={tokens_local}, experts_per_rank={experts_per_rank} "
-                    f"(moe_num_experts={self.moe_num_experts}, moe_group={self._moe_routing_group()}). "
+                    f"(moe_num_experts={self.moe_num_experts}, moe_group={moe_group}). "
                     f"tokens_owner={tokens_owner}, tokens_dispatched={tokens_dispatched}, "
                     f"batch_size={batch_size}, seq_len={seq_len}, top_k={self.moe_top_k}, cp={self.cp}."
                 )
         tokens_per_expert = tokens_local // experts_per_rank
         return tokens_owner, tokens_dispatched, tokens_local, experts_per_rank, tokens_per_expert
-
-    def _moe_routed_tokens_per_expert(
-        self,
-        batch_size: int,
-        seq_len: int,
-        *,
-        allow_padding: bool = False,
-    ) -> Tuple[int, int, int, int, int]:
-        (
-            tokens_owner,
-            _tokens_dispatched_balanced,
-            tokens_local_balanced,
-            experts_per_rank,
-            _tokens_per_expert_balanced,
-        ) = self._moe_balanced_routed_tokens_per_expert(
-            batch_size,
-            seq_len,
-            allow_padding=allow_padding,
-        )
-        share_divisor = max(1, self._moe_local_share_divisor())
-        tokens_local = self._moe_apply_expert_imbalance(tokens_local_balanced, experts_per_rank)
-        tokens_dispatched = tokens_local * share_divisor
-        # For experts_per_rank > 1 this is just an effective average used by
-        # legacy reporting paths; routed expert compute uses a separate
-        # hot/cold bucket split in get_moe_ffn_f/get_moe_ffn_b.
-        tokens_per_expert = int(math.ceil(float(tokens_local) / float(experts_per_rank)))
-        return tokens_owner, tokens_dispatched, tokens_local, experts_per_rank, tokens_per_expert
-
-    def _moe_routed_compute_buckets(
-        self,
-        tokens_per_expert_balanced: int,
-        experts_per_rank: int,
-    ) -> List[Tuple[int, int, str]]:
-        """Build routed expert compute buckets for the worst-case MoE rank.
-
-        The balanced path uses one repeated batched GEMM for all local experts.
-        Under expert imbalance with multiple experts per rank, we approximate the
-        hottest rank as one hot expert plus a uniform cold bucket for the
-        remaining local experts. That preserves the original worst-rank latency
-        abstraction without needing per-expert graphs.
-        """
-
-        tokens_per_expert_balanced = int(tokens_per_expert_balanced)
-        experts_per_rank = max(1, int(experts_per_rank))
-        if tokens_per_expert_balanced <= 0:
-            return []
-        profile = self._moe_imbalance_profile(experts_per_rank)
-        if profile.hot_expert_factor <= 1.0 or experts_per_rank <= 1:
-            return [(experts_per_rank, tokens_per_expert_balanced, "uniform")]
-
-        tokens_local_balanced = tokens_per_expert_balanced * experts_per_rank
-        target_local_tokens = self._moe_apply_expert_imbalance(tokens_local_balanced, experts_per_rank)
-        hot_tokens = max(
-            tokens_per_expert_balanced,
-            int(math.ceil(float(tokens_per_expert_balanced) * profile.hot_expert_factor)),
-        )
-        cold_tokens = max(
-            0,
-            int(math.floor(float(tokens_per_expert_balanced) * profile.cold_expert_factor)),
-        )
-        remaining_experts = max(0, experts_per_rank - 1)
-        if remaining_experts > 0 and (hot_tokens + cold_tokens * remaining_experts) < target_local_tokens:
-            cold_tokens = int(
-                math.ceil(float(max(0, target_local_tokens - hot_tokens)) / float(remaining_experts))
-            )
-
-        buckets: List[Tuple[int, int, str]] = [(1, hot_tokens, "hot")]
-        if remaining_experts > 0 and cold_tokens > 0:
-            buckets.append((remaining_experts, cold_tokens, "cold"))
-        return buckets
 
     def _param_stats_per_rank(
         self,
@@ -822,14 +449,19 @@ class TimeCalculationLLM(TimeCalculation):
         tp = max(1, self.tp)
         pp = max(1, self.pp)
 
-        # BUG_LEDGER 18 — the memory/ZeRO census and the gradient census are the
-        # SAME question, so they read the same function. This used to spell the
-        # MLP out inline as `intermediate_size * ffn_proj_factor * hidden_dim / tp`,
-        # which is exactly what `layer_params_per_rank` returns for a dense layer
-        # (`_ffn1_output_dim` is `2*inter` gated / `inter` otherwise, plus `inter`).
-        params_per_layer_per_rank = sum(
-            self.layer_params_per_rank(hidden_dim, intermediate_size, moe=False).values()
-        )
+        ffn_proj_factor = 3 if llm_util.is_llama_style(self.model_type) else 2
+        if llm_util.is_glm_style(self.model_type):
+            _head_dim, q_size, kv_size = llm_util.attention_dim_sizes(
+                hidden_dim,
+                self.num_heads,
+                self.kv_heads,
+                head_dim=getattr(self, "head_dim", None),
+            )
+            attention_params = (hidden_dim * (q_size + 2 * kv_size)) + (q_size * hidden_dim)
+        else:
+            attention_params = 4 * hidden_dim * hidden_dim
+        transformer_param_layer = attention_params + intermediate_size * ffn_proj_factor * hidden_dim
+        params_per_layer_per_rank = transformer_param_layer / tp
 
         total_transformer_params = params_per_layer_per_rank * self.num_layers
         if pp == 1:
@@ -839,26 +471,8 @@ class TimeCalculationLLM(TimeCalculation):
             transformer_params_local = params_per_layer_per_rank * layers_per_stage
             transformer_params_local = min(transformer_params_local, total_transformer_params)
 
-        if self.disable_embedding_unembedding:
-            embedding_params = 0.0
-            output_params = 0.0
-        elif self._is_vit_model():
-            embedding_params = float(
-                llm_util.vit_patch_embed_param_count(
-                    hidden_dim=hidden_dim,
-                    patch_size=self.patch_size,
-                    in_chans=self.in_chans,
-                )
-            )
-            output_params = float(
-                llm_util.vit_head_param_count(
-                    hidden_dim=hidden_dim,
-                    num_classes=getattr(self, "num_classes", 0),
-                )
-            )
-        else:
-            embedding_params = vocab_size * hidden_dim / tp
-            output_params = 0.0 if self.tied_embeddings else embedding_params
+        embedding_params = vocab_size * hidden_dim / tp
+        output_params = 0.0 if self.tied_embeddings else embedding_params
 
         if pp == 1:
             total_params_per_rank = transformer_params_local + embedding_params + output_params
@@ -877,85 +491,25 @@ class TimeCalculationLLM(TimeCalculation):
 
     def get_kv_size_bytes(self) -> int:
         """Return the total size in bytes of the KV cache."""
-        if getattr(self, "disable_kv_cache", False):
-            return 0
-        if self.attention_type == "mla":
-            per_token_bytes = llm_util.attention_kv_cache_token_bytes(
-                "mla",
-                batch_size=self.micro_batch,
-                kv_heads=self.kv_heads,
-                head_dim=self.head_dim,
-                precision_bytes=self.precision.kv_cache,
-                kv_lora_rank=self.kv_lora_rank,
-                num_heads=self.num_heads,
-                qk_nope_head_dim=self.qk_nope_head_dim,
-                qk_rope_head_dim=self.qk_rope_head_dim,
-                v_head_dim=self.v_head_dim,
-            )
-            return int(math.ceil(float(self.seq_len) * float(per_token_bytes)))
         head_dim = getattr(self, "head_dim", None)
         if head_dim is None:
             head_dim = self.hidden_dim // self.num_heads
         total_elements = 2 * self.seq_len * self.micro_batch * head_dim * self.kv_heads
         return total_elements * self.precision.kv_cache
 
-    def _attention_param_components(self, hidden_dim: int) -> Tuple[int, int]:
-        if self.attention_type == "mla":
-            params = llm_util.mla_attention_param_sizes(
-                hidden_dim,
-                self.num_heads,
-                self.q_lora_rank,
-                self.kv_lora_rank,
-                self.qk_nope_head_dim,
-                self.qk_rope_head_dim,
-                self.v_head_dim,
-            )
-            return int(params["d_proj"] + params["u_proj_q"] + params["u_proj_kv"]), int(
-                params["out_proj"]
-            )
-        _head_dim, q_size, kv_size = llm_util.attention_dim_sizes(
-            hidden_dim,
-            self.num_heads,
-            self.kv_heads,
-            head_dim=getattr(self, "head_dim", None),
-        )
-        qkv_params = int(hidden_dim * (q_size + 2 * kv_size))
-        output_params = int(q_size * hidden_dim)
-        return qkv_params, output_params
+    def kv_tokens_for_kind(self, kind: str, total_tokens: int) -> int:
+        """Tokens of KV a layer of this kind keeps: local layers cap at the window."""
+        window = getattr(self, "attention_window", None)
+        if kind == "local" and window is not None:
+            return min(int(total_tokens), int(window.size))
+        return int(total_tokens)
 
-    def _attention_param_components_per_rank(self, hidden_dim: int) -> Tuple[float, float]:
-        if self.attention_type == "mla":
-            groups = llm_util.mla_attention_param_groups(
-                hidden_dim,
-                self.num_heads,
-                self.q_lora_rank,
-                self.kv_lora_rank,
-                self.qk_nope_head_dim,
-                self.qk_rope_head_dim,
-                self.v_head_dim,
-            )
-            qkv_params = (
-                groups["d_proj_q"]
-                + groups["d_proj_kv"]
-                + (
-                    groups["u_proj_q_nope"]
-                    + groups["u_proj_q_rope"]
-                    + groups["u_proj_k_nope"]
-                    + groups["u_proj_v"]
-                )
-                / float(max(1, self.tp))
-            )
-            output_params = groups["out_proj"] / float(max(1, self.tp))
-            return float(qkv_params), float(output_params)
-        qkv_params, output_params = self._attention_param_components(hidden_dim)
-        return (
-            float(qkv_params) / float(max(1, self.tp)),
-            float(output_params) / float(max(1, self.tp)),
-        )
-
-    def _attention_param_total_per_rank(self, hidden_dim: int) -> float:
-        qkv_params, output_params = self._attention_param_components_per_rank(hidden_dim)
-        return float(qkv_params + output_params)
+    def get_kv_cache_bytes_by_layer(self, total_tokens: int) -> List[float]:
+        """Per-layer KV cache bytes (this rank, before tp sharding) at total_tokens of context."""
+        head_dim = getattr(self, "head_dim", None) or self.hidden_dim // self.num_heads
+        per_token = 2 * self.micro_batch * head_dim * self.kv_heads * self.precision.kv_cache
+        kinds = self.layer_block_kinds or ["global"] * self.num_layers
+        return [per_token * self.kv_tokens_for_kind(k, total_tokens) for k in kinds]
 
     @staticmethod
     def _derive_execution_mode(hw_config) -> ExecutionMode:
@@ -1014,8 +568,6 @@ class TimeCalculationLLM(TimeCalculation):
             if gemm_type in (GemmType.ATTENTION_SCORE, GemmType.ATTENTION_OUTPUT):
                 shard_batch = math.ceil(batch / tp)
                 batch_scale = 1.0 / tp
-            elif gemm_type == GemmType.MLA_DOWN_PROJ:
-                pass
             elif gemm_type in (GemmType.QKV, GemmType.FFN1):
                 shard_n = math.ceil(n / tp)
             elif gemm_type in (GemmType.OUT_PROJ, GemmType.FFN2):
@@ -1026,12 +578,9 @@ class TimeCalculationLLM(TimeCalculation):
                 raise ValueError(f"Unsupported GEMM type for tensor parallelism: {gemm_type}")
         elif mode == ParallelismMode.CONTEXT:
             shard_m = math.ceil(m / cp)
-            if gemm_type == GemmType.ATTENTION_SCORE:
-                shard_n = math.ceil(n / cp)
-            elif gemm_type == GemmType.ATTENTION_OUTPUT:
-                shard_k = math.ceil(k / cp)
-            elif gemm_type not in (
-                GemmType.MLA_DOWN_PROJ,
+            if gemm_type not in (
+                GemmType.ATTENTION_SCORE,
+                GemmType.ATTENTION_OUTPUT,
                 GemmType.QKV,
                 GemmType.OUT_PROJ,
                 GemmType.FFN1,
@@ -1041,16 +590,9 @@ class TimeCalculationLLM(TimeCalculation):
                 raise ValueError(f"Unsupported GEMM type for context parallelism: {gemm_type}")
         elif mode == ParallelismMode.TENSOR_CONTEXT_HYBRID:
             shard_m = math.ceil(m / cp)
-            if gemm_type == GemmType.ATTENTION_SCORE:
+            if gemm_type in (GemmType.ATTENTION_SCORE, GemmType.ATTENTION_OUTPUT):
                 shard_batch = math.ceil(batch / tp)
                 batch_scale = 1.0 / tp
-                shard_n = math.ceil(n / cp)
-            elif gemm_type == GemmType.ATTENTION_OUTPUT:
-                shard_batch = math.ceil(batch / tp)
-                batch_scale = 1.0 / tp
-                shard_k = math.ceil(k / cp)
-            elif gemm_type == GemmType.MLA_DOWN_PROJ:
-                pass
             elif gemm_type in (GemmType.QKV, GemmType.FFN1, GemmType.LINEAR_SOFTMAX):
                 shard_n = math.ceil(n / tp)
             elif gemm_type in (GemmType.OUT_PROJ, GemmType.FFN2):
@@ -1082,168 +624,8 @@ class TimeCalculationLLM(TimeCalculation):
     def _effective_dims(cls, gemm: Tuple[int, ...]) -> Tuple[int, int, int, int]:
         batch, m, k, n = cls._expand_gemm_descriptor(gemm) 
         return batch, batch * m, k, n
-
-    def _is_vit_model(self) -> bool:
-        return llm_util.is_vit_style(getattr(self, "model_type", ""))
-
-    def _uses_gated_mlp(self) -> bool:
-        return llm_util.uses_gated_mlp(
-            self.model_type,
-            swiglu_mlp=getattr(self, "swiglu_mlp", False),
-        )
-
     def _ffn1_output_dim(self, intermediate_size: int) -> int:
-        return 2 * intermediate_size if self._uses_gated_mlp() else intermediate_size
-
-    def _dense_ffn_param_components_per_rank(
-        self, hidden_dim: int, intermediate_size: int
-    ) -> Tuple[float, float]:
-        """Return ``(ffn1_params, ffn2_params)`` **owned by this rank**.
-
-        BUG_LEDGER 13. The dense MLP is tensor-parallel exactly like attention:
-        FFN1 (``h -> ffn``) is column-parallel and FFN2 (``ffn -> h``) is
-        row-parallel, so each of the ``tp`` ranks owns ``1/tp`` of both. The
-        authoritative per-rank parameter census agrees --- ``_param_stats_per_rank``
-        computes ``intermediate_size * ffn_proj_factor * hidden_dim / tp`` --- and
-        so does the MoE branch of the gradient helpers below (``expert_param_size /
-        tp`` under ``tp_ep``).
-
-        This exists because the three gradient/apply-grad call sites used to
-        write ``ffn1_dim * d`` inline, i.e. the FULL unsharded MLP, while their
-        attention terms went through :meth:`_attention_param_components_per_rank`
-        (which does divide). That asymmetry is the residue of a HALF-FINISHED
-        per-rank conversion in ``c5823bb`` ("MLA PT#1 (Megatron-equal)",
-        2026-04-03): that commit introduced
-        :meth:`_attention_param_components_per_rank` and swapped it into the
-        gradient helpers, converting the ATTENTION terms to per-rank and leaving
-        the dense MLP at ``ffn1_dim * d``. The census had been per-rank all
-        along --- before ``c5823bb`` it divided the whole layer once at the end
-        (``params_per_layer_per_rank = transformer_param_layer / tp``) --- and
-        ``173a765`` ("MoE overhaul", 2026-01-06) had already made the EXPERTS
-        per-rank. So the commit that left the MLP behind is the one explicitly
-        aiming at "Megatron-equal" accounting: about as clear an oversight
-        signature as provenance gets. At ``tp=8`` on a standard ``4h`` MLP it
-        made a layer's apply-grad and its dp gradient payload **5.667x** too
-        large.
-        """
-        tp = float(max(1, int(self.tp)))
-        ffn1_params = float(self._ffn1_output_dim(intermediate_size)) * float(hidden_dim) / tp
-        ffn2_params = float(intermediate_size) * float(hidden_dim) / tp
-        return ffn1_params, ffn2_params
-
-    def _moe_ffn_param_components_per_rank(
-        self, hidden_dim: int, moe_intermediate_size: int
-    ) -> Tuple[float, float]:
-        """Return ``(expert_params, router_params)`` **owned by this rank**.
-
-        The MoE counterpart of :meth:`_dense_ffn_param_components_per_rank`, and
-        the third leg of the census (**BUG_LEDGER 18**). This body used to exist
-        VERBATIM in two places — ``get_data_parallel_reduction_sizes`` and
-        ``get_data_parallel_reduction_llm`` — with a partial third copy in the
-        ``ep_dense_sync_bytes`` block. Duplicated arithmetic is exactly how the
-        dense MLP came to disagree with the census in the first place (item 13),
-        so it lives once.
-
-        ``tp_ep`` decides whether experts are ALSO tensor-sharded on top of the
-        expert-parallel split; the router is a ``hidden x num_experts`` matrix
-        replicated on every rank.
-        """
-        tp = max(1, int(self.tp))
-        ffn_proj_factor = 3 if self._uses_gated_mlp() else 2
-        expert_param_size = ffn_proj_factor * moe_intermediate_size * hidden_dim
-        moe_group = max(1, int(self._moe_routing_group()))
-        per_expert = (expert_param_size / tp) if bool(getattr(self, "tp_ep", True)) else expert_param_size
-        experts_per_rank = (self.moe_num_experts / moe_group) + self.n_shared_experts
-        expert_params = float(per_expert) * float(experts_per_rank)
-        router_params = float(hidden_dim) * float(self.moe_num_experts)
-        return expert_params, router_params
-
-    def layer_params_per_rank(
-        self, hidden_dim: int, intermediate_size: int, *, moe: bool = False
-    ) -> Dict[str, float]:
-        """**THE** per-rank parameter census for ONE transformer layer.
-
-        BUG_LEDGER 18. Four call sites used to answer "how many parameters does
-        this rank own" independently — ``_param_stats_per_rank`` (memory/ZeRO),
-        the apply-grad price, the dp gradient payload and the EP-sync payload —
-        and three of them disagreed until 2026-07-27 (items 12 and 13). They now
-        all route through here, so a future divisor can only be wrong in ONE
-        place, and `tests/test_grad_param_census.py` asserts the four agree.
-
-        Keys are component names so a caller that needs a SUBSET (the EP dense
-        sync wants attention + MLP but not the experts) can take it by name
-        instead of re-deriving the arithmetic.
-        """
-        qkv, output = self._attention_param_components_per_rank(hidden_dim)
-        params: Dict[str, float] = {"qkv": float(qkv), "output": float(output)}
-        if moe:
-            experts, router = self._moe_ffn_param_components_per_rank(hidden_dim, intermediate_size)
-            params["experts"] = experts
-            params["router"] = router
-        else:
-            ffn1, ffn2 = self._dense_ffn_param_components_per_rank(hidden_dim, intermediate_size)
-            params["ffn1"] = ffn1
-            params["ffn2"] = ffn2
-        return params
-
-    def _vit_sequence_shard_degree(self) -> int:
-        if not self._is_vit_model():
-            return 1
-        mode = self.get_parallelism_mode()
-        if mode in (
-            ParallelismMode.TENSOR_SEQUENCE,
-            ParallelismMode.CONTEXT,
-            ParallelismMode.TENSOR_CONTEXT_HYBRID,
-        ):
-            return max(1, int(self._sequence_parallel_degree()))
-        return 1
-
-    def _vit_pool_token_count(self) -> int:
-        if not self._is_vit_model():
-            return 0
-        seq_degree = self._vit_sequence_shard_degree()
-        pooled_tokens = max(1, int(self.seq_len) - int(getattr(self, "num_prefix_tokens", 0)))
-        return max(1, int(math.ceil(float(pooled_tokens) / float(seq_degree))))
-
-    def _vit_patch_embed_gemm(self, batch: int, hidden_dim: int) -> Tuple[int, int, int, int]:
-        return (
-            int(batch),
-            int(getattr(self, "num_patches", 0)),
-            int(getattr(self, "patch_dim", 0)),
-            int(hidden_dim),
-        )
-
-    def _vit_pool_time(self, *, batch: int, hidden_dim: int, backward: bool) -> Tuple[float, float]:
-        if not self._is_vit_model():
-            return 0.0, 0.0
-        output_elements = float(batch) * float(hidden_dim)
-        reduce_tokens = float(self._vit_pool_token_count())
-        flops = output_elements * reduce_tokens
-        mem = self.precision.activations * (output_elements * (reduce_tokens + 1.0))
-        time = self.roofline(
-            flops,
-            mem,
-            name="vit_pool_b" if backward else "vit_pool_f",
-            mem_level=self.num_levels - 1,
-        ) + self.O
-        seq_degree = self._vit_sequence_shard_degree()
-        if seq_degree > 1:
-            pooled_bytes = math.ceil(
-                float(batch) * float(hidden_dim) * float(self.precision.activations)
-            )
-            if pooled_bytes > 0:
-                axis_hint = "cp" if self.cp > 1 else "tp"
-                time += self.network_model.collective(
-                    kind=ALL_REDUCE,
-                    size_bytes=pooled_bytes,
-                    participants=seq_degree,
-                    ib=self.links[axis_hint].bandwidth,
-                    ll=self.links[axis_hint].latency,
-                    local_bytes=0,
-                    debug_label="vit_pool_b" if backward else "vit_pool_f",
-                    axis=axis_hint,
-                )
-        return time, mem
+        return 2 * intermediate_size if llm_util.is_llama_style(self.model_type) else intermediate_size
     # def sequence
     def get_tensor_reduction_time(
         self,
@@ -1273,7 +655,7 @@ class TimeCalculationLLM(TimeCalculation):
         )
         return reduction_time
 
-    def flash_attention_kernel_forward(self, batch_size, hidden_dim, seq_len, num_heads, kv_heads, num_SMs) -> Tuple[Dict[str, float], Dict[str, float], Dict[str, float]]:
+    def flash_attention_kernel_forward(self, batch_size, hidden_dim, seq_len, num_heads, kv_heads, num_SMs, window=None) -> Tuple[Dict[str, float], Dict[str, float], Dict[str, float]]:
         """Return time for flash attention kernel."""
         
         shard_seq = math.ceil(seq_len / max(1, self.cp)) 
@@ -1286,23 +668,9 @@ class TimeCalculationLLM(TimeCalculation):
         Br = min(Bc, d) # q tile size
         Tr = math.ceil(shard_seq / Br) #number of q tiles
         Tc =  math.ceil(shard_seq / Bc) #number of kv tiles
-
-        # For LLM (causal) flash-attn, skip tiles that are strictly above the diagonal (upper triangular).
-        # We still count full work for diagonal tiles; we do not model any fine-grained masking within a tile.
-        causal = str(getattr(self, "mode", "")).upper() == "LLM"
-        if causal:
-            active_tiles = 0
-            for r in range(Tr):
-                max_q = (r + 1) * Br - 1
-                max_c = max_q // Bc
-                if max_c < 0:
-                    continue
-                if max_c >= Tc:
-                    max_c = Tc - 1
-                active_tiles += max_c + 1
-        else:
-            active_tiles = Tc * Tr
-
+        # Local (sliding-window) layers: each q tile only visits the kv tiles inside its band
+        Tc_eff = Tc if window is None else min(Tc, math.ceil(int(window) / Bc) + 1)
+        
 
         attention_forward_reduction_time = 0
         attention_size_f = 0
@@ -1314,24 +682,23 @@ class TimeCalculationLLM(TimeCalculation):
         # attention score gemm
         load_q_bytes = Br * d * self.precision.activations #load query for one tile assuming k is already in shared memory
         attn_score_time_per_tile = self.get_gemm_time(Br, d, Bc, "attention_score_f",read_bytes_l2=load_q_bytes, flashattn_enable=True)[0] 
-        attn_score_time = attn_score_time_per_tile * active_tiles #attention score gemm time for one head
+        attn_score_time = attn_score_time_per_tile * Tc_eff * Tr #attention score gemm time for one head
 
         # Softmax time
         elements = Br * Bc
         flops = SOFTMAX_FORWARD_FLOPS_PER_ELEMENT * elements  
-        attn_scale_softmax_time = self.roofline(flops, 1, "attention_scale_softmax", mem_level=self.num_levels - 1) * active_tiles #use roofline model for softmax time with no memory access, memory access set to 1 because roofline does not accept 0 memory access
+        attn_scale_softmax_time = self.roofline(flops, 1, "attention_scale_softmax", mem_level=self.num_levels - 1) * Tc_eff * Tr #use roofline model for softmax time with no memory access, memory access set to 1 because roofline does not accept 0 memory access
         
         # attention output gemm
         output_bytes = Br * d * self.precision.activations #load value for one tile S is already in shared memory
         attn_output_time_per_tile = self.get_gemm_time(Br, Bc, d, "attention_output", read_bytes_l2=output_bytes, write_bytes_l2=output_bytes, flashattn_enable=True)[0] 
-        attn_output_time = attn_output_time_per_tile * active_tiles #attention output gemm time for one head
+        attn_output_time = attn_output_time_per_tile * Tc_eff * Tr #attention output gemm time for one head
         
         
-        attn_score_time *= batch_size * num_heads / max(1, self.tp)
-        attn_score_time += self.O
+        attn_score_time *= batch_size * num_heads / max(1, self.tp) + self.O
         attn_scale_softmax_time *= batch_size * num_heads / max(1, self.tp)
-        attn_output_time *= batch_size * num_heads / max(1, self.tp)
-        attn_output_time += self.O
+        attn_output_time *= batch_size * num_heads / max(1, self.tp) + self.O
+
 
         attention_forward_gemm_time = initial_load_time + attn_score_time + attn_scale_softmax_time + attn_output_time
         attention_forward_time = attention_forward_gemm_time + attention_forward_reduction_time
@@ -1354,22 +721,6 @@ class TimeCalculationLLM(TimeCalculation):
         Br = min(Bc, d) # q tile size
         Tr = math.ceil(shard_seq / Br) #number of q tiles
         Tc =  math.ceil(shard_seq / Bc) #number of kv tiles
-
-        # For LLM (causal) flash-attn, skip tiles that are strictly above the diagonal (upper triangular).
-        # We still count full work for diagonal tiles; we do not model any fine-grained masking within a tile.
-        causal = str(getattr(self, "mode", "")).upper() == "LLM"
-        if causal:
-            active_tiles = 0
-            for r in range(Tr):
-                max_q = (r + 1) * Br - 1
-                max_c = max_q // Bc
-                if max_c < 0:
-                    continue
-                if max_c >= Tc:
-                    max_c = Tc - 1
-                active_tiles += max_c + 1
-        else:
-            active_tiles = Tc * Tr
         
         attention_backward_reduction_time = 0
         attention_size_b = 0
@@ -1382,45 +733,40 @@ class TimeCalculationLLM(TimeCalculation):
         # attention score recompute
         load_q_bytes = Br * d * self.precision.activations #load query for one tile assuming k is already in shared memory
         attn_score_time_per_tile = self.get_gemm_time(Br, d, Bc, "attention_score_b",read_bytes_l2=load_q_bytes, flashattn_enable=True)[0] #recompute S = QK^T for backward [Br, Bc]
-        attn_score_time = attn_score_time_per_tile * active_tiles #attention score gemm time for one head
+        attn_score_time = attn_score_time_per_tile * Tc * Tr #attention score gemm time for one head
         
         # Softmax recompute time 
         elements = Br * Bc
         flops = SOFTMAX_FORWARD_FLOPS_PER_ELEMENT * elements  
-        attn_scale_softmax_time = self.roofline(flops, 1, "attention_scale_softmax_recompute", mem_level=self.num_levels - 1) * active_tiles #use roofline model for softmax time with no memory access, memory access set to 1 because roofline does not accept 0 memory access
+        attn_scale_softmax_time = self.roofline(flops, 1, "attention_scale_softmax_recompute", mem_level=self.num_levels - 1) * Tc * Tr #use roofline model for softmax time with no memory access, memory access set to 1 because roofline does not accept 0 memory access
         
         # dV dP
         load_o_bytes = Br * d * self.precision.activations #load output for one tile assuming v is already in shared memory
         act_dO_time_per_tile = self.get_gemm_time(Bc, Br, d, "attention_output_b", read_bytes_l2=load_o_bytes, flashattn_enable=True)[0] #dV = P^T * dO  [Bc, d]
         act_dP_time_per_tile = self.get_gemm_time(Br, d, Bc, "attention_score_b", read_bytes_l2=0, flashattn_enable=True)[0] #dP = dO * V^T [Br, Bc]
-        act_dO_time = act_dO_time_per_tile * active_tiles #dV time for one head
-        act_dP_time = act_dP_time_per_tile * active_tiles #dP time for one head
+        act_dO_time = act_dO_time_per_tile * Tc * Tr #dV time for one head
+        act_dP_time = act_dP_time_per_tile * Tc * Tr #dP time for one head
         
         # compute dS
         elements = Br * Bc
         flops = (SOFTMAX_BACKWARD_FLOPS_PER_ELEMENT ) * elements 
-        softmax_time_backward = self.roofline(flops, 1, "attention_scale_softmax_b", mem_level=self.num_levels - 1) * active_tiles #use roofline model for softmax time with no memory access, memory access set to 1 because roofline does not accept 0 memory access
+        softmax_time_backward = self.roofline(flops, 1, "attention_scale_softmax_b", mem_level=self.num_levels - 1) * Tc * Tr #use roofline model for softmax time with no memory access, memory access set to 1 because roofline does not accept 0 memory access
         
         # dQ
         act_dQ_time_per_tile = self.get_gemm_time(Br, Bc, d, "attention_score_b", read_bytes_l2=0, flashattn_enable=True)[0] #dQ = dS * K [Br, d]
-        act_dQ_time = act_dQ_time_per_tile * active_tiles #dQ time for one head
+        act_dQ_time = act_dQ_time_per_tile * Tc * Tr #dQ time for one head
         
         
-        attn_score_time *= batch_size * num_heads / max(1, self.tp)
-        attn_score_time += self.O
+        attn_score_time *= batch_size * num_heads / max(1, self.tp) + self.O
         attn_scale_softmax_time *= batch_size * num_heads / max(1, self.tp)
-        act_dO_time *= batch_size * num_heads / max(1, self.tp)
-        act_dO_time += self.O
-        act_dP_time *= batch_size * num_heads / max(1, self.tp)
-        act_dP_time += self.O
+        act_dO_time *= batch_size * num_heads / max(1, self.tp) + self.O
+        act_dP_time *= batch_size * num_heads / max(1, self.tp) + self.O
         softmax_time_backward *= batch_size * num_heads / max(1, self.tp)
-        act_dQ_time *= batch_size * num_heads / max(1, self.tp)
-        act_dQ_time += self.O
+        act_dQ_time *= batch_size * num_heads / max(1, self.tp) + self.O
         if self.full_recomputation:  #attention recompute is already included in full recomputation   
             recompute_time = 0
         else:
             recompute_time = attn_score_time + attn_scale_softmax_time #selective recomputation only recompute attention score and softmax
-            
         attention_backward_gemm_time = initial_load_time + recompute_time + act_dO_time + act_dP_time + softmax_time_backward + act_dQ_time
         attention_backward_time = attention_backward_gemm_time + attention_backward_reduction_time
         
@@ -1485,29 +831,21 @@ class TimeCalculationLLM(TimeCalculation):
             return 0
         if gemm_type is None:
             return int(k * n)
-        if gemm_type == GemmType.MLA_DOWN_PROJ:
-            return int(k * n)
         if gemm_type in (GemmType.QKV, GemmType.FFN1, GemmType.LINEAR_SOFTMAX):
             return int(k * shard_n)
         if gemm_type in (GemmType.OUT_PROJ, GemmType.FFN2):
             return int(shard_k * n)
         return 0
     
-    def parallelism_gemm_forward(
-        self,
-        gemm: Tuple[int, ...],
-        name: str,
-        gemm_type: Optional[GemmType] = None,
-        *,
-        decode: bool = False,
-    ) -> Any:
+    # assuming no context parallelism for now
+    def parallelism_gemm_forward(self, gemm: Tuple[int, ...], name: str, gemm_type: Optional[GemmType] = None) -> Any:
         parallelism_mode = self.get_parallelism_mode()
         if parallelism_mode == ParallelismMode.TENSOR or parallelism_mode == ParallelismMode.TENSOR_SEQUENCE:
             return self._tensor_parallelism_gemm_forward(gemm, name, gemm_type) # also return flops and mem accesses
         elif parallelism_mode == ParallelismMode.CONTEXT:
-            return self._context_parallelism_gemm_forward(gemm, name, gemm_type, decode=decode)
+            return self._context_parallelism_gemm_forward(gemm, name, gemm_type)
         elif parallelism_mode == ParallelismMode.TENSOR_CONTEXT_HYBRID:
-            return self._tensor_context_hybrid_gemm_forward(gemm, name, gemm_type, decode=decode)
+            return self._tensor_context_hybrid_gemm_forward(gemm, name, gemm_type)
         elif parallelism_mode == ParallelismMode.SINGLE:
             return self.single_gpu_gemm_forward(gemm, name, gemm_type) # also return flops and mem accesses
         else:
@@ -1563,8 +901,6 @@ class TimeCalculationLLM(TimeCalculation):
         gemm: Tuple[int, ...],
         name: str,
         gemm_type: Optional[GemmType] = None,
-        *,
-        decode: bool = False,
     ) -> Tuple[float, float, float, float, Any]:
         """
         Megatron-LM style TPxCP hybrid forward GEMM behavior.
@@ -1609,7 +945,7 @@ class TimeCalculationLLM(TimeCalculation):
             gemm_time, _, _, mem_accesses = self.get_gemm_time(
                 shard_spec.shard_m,
                 shard_spec.k,
-                shard_spec.n if not decode else shard_spec.shard_n,
+                shard_spec.n,
                 name,
                 disable_overhead=True,
             )
@@ -1617,19 +953,12 @@ class TimeCalculationLLM(TimeCalculation):
         elif gemm_type == GemmType.ATTENTION_OUTPUT:  # attention gemm
             gemm_time, _, _, mem_accesses = self.get_gemm_time(
                 shard_spec.shard_m,
-                shard_spec.k if not decode else shard_spec.shard_k,  
+                shard_spec.k,
                 shard_spec.n,
                 name,
                 disable_overhead=True,
             )
             gemm_time = gemm_time * batch * shard_spec.batch_scale + self.O
-        elif gemm_type == GemmType.MLA_DOWN_PROJ:
-            gemm_time, _, _, mem_accesses = self.get_gemm_time(
-                shard_spec.shard_m,
-                shard_spec.k,
-                shard_spec.n,
-                name,
-            )
         elif gemm_type == GemmType.QKV:  # column wise
             gemm_time, _, _, mem_accesses = self.get_gemm_time(
                 shard_spec.shard_m,
@@ -1637,11 +966,7 @@ class TimeCalculationLLM(TimeCalculation):
                 shard_spec.shard_n,
                 name,
             )
-            if decode:
-                # for the current token shard instead of full-context K/V.
-                total_bytes = shard_spec.shard_m * shard_spec.k * self.precision.activations
-            else:
-                total_bytes = self.get_kv_size_bytes() / self.tp  # each tp group holds a tp shard of kv for each cp group
+            total_bytes = self.get_kv_size_bytes()  / self.tp # each tp group holds a tp shard of kv for each cp group
             kind = ALL_GATHER
             participants = self.cp # all gather K V for each cp group
             axis_hint = "cp"
@@ -1757,19 +1082,6 @@ class TimeCalculationLLM(TimeCalculation):
                 shard_spec.n,
                 name,
             )[0] * batch * shard_spec.batch_scale
-        elif gemm_type == GemmType.MLA_DOWN_PROJ:
-            grad_time_act = self.get_gemm_time(
-                shard_spec.shard_m,
-                shard_spec.n,
-                shard_spec.k,
-                name,
-            )[0]
-            grad_time_wt = self.get_gemm_time(
-                shard_spec.k,
-                shard_spec.shard_m,
-                shard_spec.n,
-                name,
-            )[0]
         elif gemm_type == GemmType.QKV:  # column wise
             grad_time_act = self.get_gemm_time(
                 shard_spec.shard_m,
@@ -1923,13 +1235,6 @@ class TimeCalculationLLM(TimeCalculation):
                 disable_overhead=True,
             )
             gemm_time = gemm_time * batch * shard_spec.batch_scale + self.O
-        elif gemm_type == GemmType.MLA_DOWN_PROJ:
-            gemm_time,_,_, mem_accesses = self.get_gemm_time(
-                shard_spec.shard_m,
-                shard_spec.k,
-                shard_spec.n,
-                name,
-            )
         elif gemm_type in (GemmType.QKV, GemmType.FFN1):  # column wise
             gemm_time,_,_, mem_accesses = self.get_gemm_time(
                 shard_spec.shard_m,
@@ -2020,19 +1325,6 @@ class TimeCalculationLLM(TimeCalculation):
                 name,
                 disable_overhead=True,
             )[0] * batch * shard_spec.batch_scale + self.O
-        elif gemm_type == GemmType.MLA_DOWN_PROJ:
-            grad_time_act = self.get_gemm_time(
-                shard_spec.shard_m,
-                shard_spec.n,
-                shard_spec.k,
-                name,
-            )[0]
-            grad_time_wt = self.get_gemm_time(
-                shard_spec.k,
-                shard_spec.shard_m,
-                shard_spec.n,
-                name,
-            )[0]
         elif gemm_type in (GemmType.QKV, GemmType.FFN1):  # column wise
             grad_time_act = self.get_gemm_time(
                 shard_spec.shard_m,
@@ -2099,7 +1391,6 @@ class TimeCalculationLLM(TimeCalculation):
         gemm: Tuple[int, ...],
         name: str,
         gemm_type: Optional[GemmType] = None,
-        decode: bool = False,
     ) -> Tuple[float, float, float, float, Any]:
         """
         Megatron-LM style context-parallel (CP) forward GEMM behavior.
@@ -2123,22 +1414,14 @@ class TimeCalculationLLM(TimeCalculation):
             raise ValueError("gemm_type is required for context-parallel forward GEMM")
         shard_spec = self._shard_gemm_descriptor(gemm, gemm_type)
         if gemm_type in (GemmType.ATTENTION_SCORE, GemmType.ATTENTION_OUTPUT):  # attention gemm
-            
-            gemm_time, _, _, mem_accesses = self.get_gemm_time(
-                shard_spec.shard_m,
-                shard_spec.k,
-                shard_spec.n if not decode else shard_spec.shard_n,  
-                name,
-                disable_overhead=True,
-            ) 
-            gemm_time = gemm_time * batch + self.O
-        elif gemm_type == GemmType.MLA_DOWN_PROJ:
             gemm_time, _, _, mem_accesses = self.get_gemm_time(
                 shard_spec.shard_m,
                 shard_spec.k,
                 shard_spec.n,
                 name,
+                disable_overhead=True,
             )
+            gemm_time = gemm_time * batch + self.O
         elif gemm_type == GemmType.QKV:  # qkv gemm
             gemm_time, _, _, mem_accesses = self.get_gemm_time(
                 shard_spec.shard_m,
@@ -2146,7 +1429,7 @@ class TimeCalculationLLM(TimeCalculation):
                 shard_spec.n,
                 name,
             )
-            total_bytes = self.get_kv_size_bytes() if not decode else shard_spec.shard_m * shard_spec.k * self.precision.activations  # in decode, only need to broadcast the Q for the current token
+            total_bytes = self.get_kv_size_bytes()
         elif gemm_type in (GemmType.OUT_PROJ, GemmType.FFN1, GemmType.FFN2):
             gemm_time, _, _, mem_accesses = self.get_gemm_time(
                 shard_spec.shard_m,
@@ -2223,7 +1506,7 @@ class TimeCalculationLLM(TimeCalculation):
                 name,
                 disable_overhead=True,
             )[0] * batch + self.O
-        elif gemm_type in (GemmType.MLA_DOWN_PROJ, GemmType.QKV, GemmType.FFN1, GemmType.FFN2):
+        elif gemm_type in (GemmType.QKV, GemmType.FFN1, GemmType.FFN2):
             grad_time_act = self.get_gemm_time(
                 shard_spec.shard_m,
                 shard_spec.n,
@@ -2414,47 +1697,22 @@ class TimeCalculationLLM(TimeCalculation):
             allow_padding = self._moe_allow_padding()
         (
             tokens_owner,
-            _tokens_dispatched,
-            _tokens_local,
+            tokens_dispatched,
+            tokens_local,
             experts_per_rank,
-            tokens_per_expert_balanced,
-        ) = self._moe_balanced_routed_tokens_per_expert(batch_size, seq_len, allow_padding=allow_padding)
+            tokens_per_expert,
+        ) = self._moe_routed_tokens_per_expert(batch_size, seq_len, allow_padding=allow_padding)
         tokens_shared = self._moe_tokens_shared(tokens_owner)
 
+        m_per_expert = tokens_per_expert * max(1, int(self.cp))
+        gemm_override = (experts_per_rank, m_per_expert, k, n)
         use_tp_sharded = bool(getattr(self, "tp_ep", True))
-        gemm_time = 0.0
-        tp_comm_time = 0.0
-        tp_comm_bytes = 0
-        total_flops = 0.0
-        mem_accesses_total: Dict[str, float] = {}
-        for bucket_batch, bucket_tokens_per_expert, bucket_label in self._moe_routed_compute_buckets(
-            tokens_per_expert_balanced,
-            experts_per_rank,
-        ):
-            m_per_expert = bucket_tokens_per_expert * max(1, int(self.cp))
-            gemm_override = (bucket_batch, m_per_expert, k, n)
-            # Every bucket carries its label as a suffix — including the
-            # balanced "uniform" bucket — so device backends can tell
-            # token-true bucket M from per-stream decode M by name
-            # (cim_timing._MOE_BUCKET_SUFFIXES).
-            bucket_name = f"{name}_{bucket_label}"
-            (
-                bucket_gemm_time,
-                bucket_tp_comm_time,
-                bucket_tp_comm_bytes,
-                bucket_total_flops,
-                bucket_mem_accesses,
-            ) = self._batched_gemm_forward_compute(
-                gemm_override,
-                bucket_name,
-                gemm_type=gemm_type,
-                use_tp=use_tp_sharded,
-            )
-            gemm_time += bucket_gemm_time
-            tp_comm_time += bucket_tp_comm_time
-            tp_comm_bytes += bucket_tp_comm_bytes
-            total_flops += bucket_total_flops
-            mem_accesses_total = self._combine_mem(mem_accesses_total, bucket_mem_accesses)
+        gemm_time, tp_comm_time, tp_comm_bytes, total_flops, mem_accesses_total = self._batched_gemm_forward_compute(
+            gemm_override,
+            name,
+            gemm_type=gemm_type,
+            use_tp=use_tp_sharded,
+        )
 
         if tokens_shared > 0:
             shared_m = tokens_owner * max(1, int(self.cp))
@@ -2495,37 +1753,22 @@ class TimeCalculationLLM(TimeCalculation):
             allow_padding = self._moe_allow_padding()
         (
             tokens_owner,
-            _tokens_dispatched,
-            _tokens_local,
+            tokens_dispatched,
+            tokens_local,
             experts_per_rank,
-            tokens_per_expert_balanced,
-        ) = self._moe_balanced_routed_tokens_per_expert(batch_size, seq_len, allow_padding=allow_padding)
+            tokens_per_expert,
+        ) = self._moe_routed_tokens_per_expert(batch_size, seq_len, allow_padding=allow_padding)
         tokens_shared = self._moe_tokens_shared(tokens_owner)
 
+        m_per_expert = tokens_per_expert * max(1, int(self.cp))
+        gemm_override = (experts_per_rank, m_per_expert, k, n)
         use_tp_sharded = bool(getattr(self, "tp_ep", True))
-        gemm_time = 0.0
-        tp_comm_time = 0.0
-        tp_comm_bytes = 0
-        for bucket_batch, bucket_tokens_per_expert, bucket_label in self._moe_routed_compute_buckets(
-            tokens_per_expert_balanced,
-            experts_per_rank,
-        ):
-            m_per_expert = bucket_tokens_per_expert * max(1, int(self.cp))
-            gemm_override = (bucket_batch, m_per_expert, k, n)
-            # Every bucket carries its label as a suffix — including the
-            # balanced "uniform" bucket — so device backends can tell
-            # token-true bucket M from per-stream decode M by name
-            # (cim_timing._MOE_BUCKET_SUFFIXES).
-            bucket_name = f"{name}_{bucket_label}"
-            bucket_gemm_time, bucket_tp_comm_time, bucket_tp_comm_bytes = self._batched_gemm_backward_compute(
-                gemm_override,
-                bucket_name,
-                gemm_type=gemm_type,
-                use_tp=use_tp_sharded,
-            )
-            gemm_time += bucket_gemm_time
-            tp_comm_time += bucket_tp_comm_time
-            tp_comm_bytes += bucket_tp_comm_bytes
+        gemm_time, tp_comm_time, tp_comm_bytes = self._batched_gemm_backward_compute(
+            gemm_override,
+            name,
+            gemm_type=gemm_type,
+            use_tp=use_tp_sharded,
+        )
         if tokens_shared > 0:
             shared_m = tokens_owner * max(1, int(self.cp))
             shared_name = f"{name}_shared" if name else "moe_ffn_shared"
@@ -2548,33 +1791,6 @@ class TimeCalculationLLM(TimeCalculation):
         """
         Calculates the total time required for embedding operations, including computation and data transfer.
         """
-        if self._is_vit_model():
-            batch = self._effective_transformer_batch()
-            patch_gemm = self._vit_patch_embed_gemm(batch, hidden_dim)
-            gemm_time, _, _, _, _ = self.single_gpu_gemm_forward(
-                patch_gemm,
-                "vit_patch_embed_f",
-            )
-            input_image_bytes = (
-                float(batch)
-                * float(getattr(self, "image_size", (1, 1))[0])
-                * float(getattr(self, "image_size", (1, 1))[1])
-                * float(getattr(self, "in_chans", 3))
-                * float(self.precision.activations)
-            )
-            token_bytes = float(batch) * float(seq_len) * float(hidden_dim) * float(self.precision.activations)
-            prep_time = self.roofline(
-                0.0,
-                token_bytes,
-                name="vit_embedding_f",
-                mem_level=self.num_levels - 1,
-            ) + self.O
-            embedding_mem = input_image_bytes + token_bytes
-            embedding_time = gemm_time + prep_time
-            if self.h2d_bandwidth and self.h2d_bandwidth > 0:
-                embedding_time += input_image_bytes / self.h2d_bandwidth
-            return embedding_time, embedding_mem
-
         batch = self._effective_transformer_batch()
         embedding_mem = vocab_size * hidden_dim * self.precision.activations + seq_len * batch * hidden_dim * self.precision.activations
         embedding_time = self.roofline(
@@ -2595,52 +1811,10 @@ class TimeCalculationLLM(TimeCalculation):
             )
         return embedding_time + embedding_transfer_time, embedding_mem
 
-    def get_linear_softmax_f(self, gemm, name="linear_softmax_f"):
+    def get_linear_softmax_f(self, gemm):
         """Estimate time for final projection + softmax forward.
             assuming linear softmax gemm always use tensor parallelism sharded by vocab dimension
-
-        ``name`` labels the GEMM call; the decode graph passes
-        "decode_linear_softmax_f" so device backends that price by op name
-        (fws_cim) see the decode M = B rule for the lm_head (DESIGN2 1.5).
         """
-        if self._is_vit_model():
-            batch = self._effective_transformer_batch()
-            total_time = 0.0
-            total_mem = 0.0
-            ln_f, ln_comm, _ = self.get_layernorm_f(
-                batch=batch,
-                seq_len=self.seq_len,
-                d_model=self.hidden_dim,
-            )
-            total_time += ln_f + ln_comm
-            total_mem += float(batch) * float(self.seq_len) * float(self.hidden_dim) * float(self.precision.stats)
-
-            pool_time, pool_mem = self._vit_pool_time(batch=batch, hidden_dim=self.hidden_dim, backward=False)
-            total_time += pool_time
-            total_mem += pool_mem
-
-            if getattr(self, "num_classes", 0) > 0:
-                head_gemm = (batch, 1, self.hidden_dim, int(self.num_classes))
-                gemm_time, _, _, _, _ = self.single_gpu_gemm_forward(
-                    head_gemm,
-                    "vit_head_f",
-                    gemm_type=GemmType.LINEAR_SOFTMAX,
-                )
-                total_time += gemm_time
-                total_mem += (
-                    float(batch)
-                    * float(self.num_classes)
-                    * float(self.precision.activations)
-                )
-            else:
-                total_mem += (
-                    float(batch)
-                    * float(self.hidden_dim)
-                    * float(self.precision.activations)
-                )
-
-            return total_time, total_mem
-
         _, effective_m, k, n = self._effective_dims(gemm)
 
         # Previous TP-aware path kept comm time here:
@@ -2648,7 +1822,7 @@ class TimeCalculationLLM(TimeCalculation):
         #     gemm, "linear_softmax_f", gemm_type=GemmType.LINEAR_SOFTMAX
         # )
         # Linear softmax is modeled as running on a single device within each TP group.
-        gemm_time, _, _, _, _ = self.single_gpu_gemm_forward(gemm, name, gemm_type=GemmType.LINEAR_SOFTMAX)
+        gemm_time, _, _, _, _ = self.single_gpu_gemm_forward(gemm, "linear_softmax_f", gemm_type=GemmType.LINEAR_SOFTMAX)
 
             
         elements = effective_m * n / (self.tp * self.cp) # each tp-cp group holds a shard of the vocab dimension
@@ -2672,28 +1846,6 @@ class TimeCalculationLLM(TimeCalculation):
         return gemm_time + point_time, point_mem
     
     def get_linear_softmax_b(self, gemm):
-        if self._is_vit_model():
-            batch = self._effective_transformer_batch()
-            total_time = 0.0
-            if getattr(self, "num_classes", 0) > 0:
-                head_gemm = (batch, 1, self.hidden_dim, int(self.num_classes))
-                gemm_time, _, _ = self.single_gpu_gemm_backward(
-                    head_gemm,
-                    "vit_head_b",
-                    gemm_type=GemmType.LINEAR_SOFTMAX,
-                )
-                total_time += gemm_time
-
-            pool_time, _ = self._vit_pool_time(batch=batch, hidden_dim=self.hidden_dim, backward=True)
-            total_time += pool_time
-
-            ln_b, ln_comm, _ = self.get_layernorm_b(
-                batch=batch,
-                seq_len=self.seq_len,
-                d_model=self.hidden_dim,
-            )
-            total_time += ln_b + ln_comm
-            return total_time
 
 
         _, effective_m, k, n = self._effective_dims(gemm)
@@ -2906,26 +2058,12 @@ class TimeCalculationLLM(TimeCalculation):
     def get_layernorm_f(self, batch, seq_len, d_model, comm_after=False):
         tp_mode = self.get_parallelism_mode()
         seq_degree = self._sequence_parallel_degree()
-        # ONE expression for every mode, and the SAME one ``get_layernorm_b``
-        # uses: this rank's layernorm covers this rank's sequence shard, and
-        # ``seq_degree`` is what names every axis the sequence is split on.
-        # Two three-way branches collapsed into it, each an internal
-        # contradiction with a neighbour:
-        #
-        # * the HYBRID branch divided by ``self.tp`` a SECOND time, compensating
-        #   for the fall-through that made ``_sequence_parallel_degree`` answer
-        #   ``cp`` alone where sp and cp both shard. At ``tp_sp`` this rank's
-        #   element count is therefore UNCHANGED (``seq/(tp*cp)`` either way);
-        #   what changes is the ``tp_sp``-OFF hybrid, where plain TP REPLICATES
-        #   the layernorm across the tp group (that replication is exactly what
-        #   sp exists to remove) and the ``/ self.tp`` claimed a split that is
-        #   not there. No golden covers that cell.
-        # * the ``else`` charged the FULL sequence, which is right for TENSOR and
-        #   SINGLE (``seq_degree == 1``, so the expressions agree) and wrong for
-        #   CONTEXT, where each rank holds ``seq/cp`` tokens. ``get_layernorm_b``
-        #   has always divided there. One tensor, one forward and one backward,
-        #   two element counts differing by ``cp``.
-        elements = batch * math.ceil(seq_len / seq_degree) * d_model
+        if tp_mode == ParallelismMode.TENSOR_CONTEXT_HYBRID:
+            elements = batch * math.ceil(seq_len / seq_degree) * d_model / self.tp
+        elif tp_mode == ParallelismMode.TENSOR_SEQUENCE:
+            elements = batch * math.ceil(seq_len / seq_degree) * d_model
+        else:
+            elements = batch * seq_len * d_model
         compute_flops = elements * LAYER_NORM_FORWARD_FLOPS_PER_ELEMENT
         mem_bytes = self.precision.stats * elements * LAYER_NORM_FORWARD_MEM_ACCESSES
         compute_time = self.roofline(
@@ -2958,9 +2096,10 @@ class TimeCalculationLLM(TimeCalculation):
     def get_layernorm_b(self, batch, seq_len, d_model, type = Optional):
         tp_mode = self.get_parallelism_mode()
         seq_degree = self._sequence_parallel_degree()
-        # The HYBRID's second ``/ self.tp`` is gone for the reason given in
-        # :meth:`get_layernorm_f` — ``seq_degree`` names both axes now.
-        elements = batch * math.ceil(seq_len / seq_degree) * d_model
+        if tp_mode == ParallelismMode.TENSOR_CONTEXT_HYBRID:
+            elements = batch * math.ceil(seq_len / seq_degree) * d_model / self.tp
+        else:
+            elements = batch * math.ceil(seq_len / seq_degree) * d_model
         compute_flops = elements * LAYER_NORM_BACKWARD_FLOPS_PER_ELEMENT
         mem_bytes = self.precision.stats * elements * LAYER_NORM_BACKWARD_MEM_ACCESSES
 
@@ -3020,22 +2159,6 @@ class TimeCalculationLLM(TimeCalculation):
         return compute_time, 0.0, 0
     
     def get_embedding_b(self, vocab_size, seq_len, hidden_dim):
-        if self._is_vit_model():
-            batch = self._effective_transformer_batch()
-            patch_gemm = self._vit_patch_embed_gemm(batch, hidden_dim)
-            gemm_time, _, _ = self.single_gpu_gemm_backward(
-                patch_gemm,
-                "vit_patch_embed_b",
-            )
-            token_bytes = float(batch) * float(seq_len) * float(hidden_dim) * float(self.precision.gradients)
-            prep_time = self.roofline(
-                0.0,
-                token_bytes,
-                name="vit_embedding_b",
-                mem_level=self.num_levels - 1,
-            ) + self.O
-            return gemm_time + prep_time
-
         batch = self._effective_transformer_batch()
         embedding_mem = vocab_size * hidden_dim * self.precision.gradients + seq_len * batch * hidden_dim * self.precision.gradients
         embedding_mem_time = self.roofline(
@@ -3064,123 +2187,103 @@ class TimeCalculationLLM(TimeCalculation):
         return w, w_size
 
     def get_data_parallel_reduction_sizes(self, d, intermediate_size, *, moe: bool = False):
-        """dp gradient payload for ONE layer, in bytes (no timing).
-
-        Reads :meth:`layer_params_per_rank` — the ONE census (BUG_LEDGER 18).
-        The dense and MoE branches differ only in which components exist, and
-        the per-component ``ceil`` is preserved verbatim from the original so
-        the rounding is unchanged.
-        """
-        # BUG_LEDGER 19 — the payload exists whenever the REDUCTION GROUP
-        # (dp x cp) is non-trivial. The payload itself is the per-rank gradient
-        # volume and does not depend on the group size; the old `dp <= 1`
-        # short-circuit returned 0 bytes at `dp == 1, cp > 1`, where the cp
-        # ranks each hold a partial gradient that must still be summed.
-        if int(getattr(self, "dp", 1) or 1) * max(1, int(getattr(self, "cp", 1) or 1)) <= 1:
+        """Calculate communication sizes for data parallel reductions (no timing)."""
+        if not getattr(self, "dp", 1) or self.dp <= 1:
+            # No communication needed for dp=1
             return 0
-        params = self.layer_params_per_rank(d, intermediate_size, moe=moe)
-        grad_comm = self.precision.grad_communication
-        if not moe:
-            return sum(
-                math.ceil(grad_comm * params[k]) for k in ("qkv", "output", "ffn1", "ffn2")
+
+        # Calculate sizes only
+        if llm_util.is_glm_style(self.model_type):
+            _head_dim, q_size, kv_size = llm_util.attention_dim_sizes(
+                d,
+                self.num_heads,
+                self.kv_heads,
+                head_dim=getattr(self, "head_dim", None),
             )
-        # The MoE branch rounds the expert+router pair TOGETHER, as it always has.
-        return (
-            math.ceil(grad_comm * params["qkv"])
-            + math.ceil(grad_comm * params["output"])
-            + math.ceil(grad_comm * (params["experts"] + params["router"]))
+            qkv_params = d * (q_size + 2 * kv_size)
+            output_params = q_size * d
+        else:
+            qkv_params = d * 3 * d
+            output_params = d * d
+        qkv_size = math.ceil(self.precision.grad_communication * qkv_params)
+        output_size = math.ceil(self.precision.grad_communication * output_params)
+        if not moe:
+            ffn1_dim = self._ffn1_output_dim(intermediate_size)
+            ffn1_size = math.ceil(self.precision.grad_communication * ffn1_dim * d)
+            ffn2_size = math.ceil(self.precision.grad_communication * intermediate_size * d)
+            total_size = qkv_size + output_size + ffn1_size + ffn2_size
+            return total_size
+
+        ffn_proj_factor = 3 if llm_util.is_llama_style(self.model_type) else 2
+        expert_param_size = ffn_proj_factor * intermediate_size * d
+        tp = max(1, int(self.tp))
+        moe_group = max(1, int(self._moe_routing_group()))
+        routed_experts_per_rank = self.moe_num_experts / moe_group
+        shared_experts_per_rank = self.n_shared_experts
+        use_tp_sharded = bool(getattr(self, "tp_ep", True))
+        if use_tp_sharded:
+            routed_params_per_rank = (expert_param_size / tp) * routed_experts_per_rank
+        else:
+            routed_params_per_rank = expert_param_size * routed_experts_per_rank
+        if use_tp_sharded:
+            shared_params_per_rank = (expert_param_size / tp) * shared_experts_per_rank
+        else:
+            shared_params_per_rank = expert_param_size * shared_experts_per_rank
+        expert_params_per_rank = routed_params_per_rank + shared_params_per_rank
+        router_params_per_rank = d * self.moe_num_experts
+        moe_param_size = math.ceil(
+            self.precision.grad_communication * (expert_params_per_rank + router_params_per_rank)
         )
+        total_size = qkv_size + output_size + moe_param_size
+        return total_size
 
     def get_data_parallel_reduction_llm(self, d, intermediate_size, *, moe: bool = False):
-        """apply-grad compute time per rank for ONE layer, honoring ZeRO sharding.
-
-        Reads :meth:`layer_params_per_rank` — the ONE census (BUG_LEDGER 18).
-        ``apply_grad`` is priced per COMPONENT rather than on the summed total
-        because ``roofline`` is not linear in general (it takes the max of a
-        compute-bound and a memory-bound term per call), and the component split
-        is what the original charged.
-        """
-        params = self.layer_params_per_rank(d, intermediate_size, moe=moe)
-        order = ("qkv", "output", "ffn1", "ffn2") if not moe else ("qkv", "output", "experts", "router")
-        apply_grad_time = sum(self.apply_grad(int(params[k])) for k in order)
+        """Return apply_grad compute time per rank (no communication), honoring ZeRO sharding."""
+        if llm_util.is_glm_style(self.model_type):
+            _head_dim, q_size, kv_size = llm_util.attention_dim_sizes(
+                d,
+                self.num_heads,
+                self.kv_heads,
+                head_dim=getattr(self, "head_dim", None),
+            )
+            qkv_params = d * (q_size + 2 * kv_size)
+            output_params = q_size * d
+        else:
+            qkv_params = d * 3 * d
+            output_params = d * d
+        apply_grad_time = self.apply_grad(int(qkv_params)) # QKV
+        apply_grad_time += self.apply_grad(int(output_params)) # Output
+        if not moe:
+            ffn1_dim = self._ffn1_output_dim(intermediate_size)
+            apply_grad_time += self.apply_grad(int(ffn1_dim * d)) # FFN1
+            apply_grad_time += self.apply_grad(int(intermediate_size * d)) # FFN2
+        else:
+            ffn_proj_factor = 3 if llm_util.is_llama_style(self.model_type) else 2
+            expert_param_size = ffn_proj_factor * intermediate_size * d
+            tp = max(1, int(self.tp))
+            moe_group = max(1, int(self._moe_routing_group()))
+            routed_experts_per_rank = self.moe_num_experts / moe_group
+            shared_experts_per_rank = self.n_shared_experts
+            use_tp_sharded = bool(getattr(self, "tp_ep", True))
+            if use_tp_sharded:
+                routed_params_per_rank = (expert_param_size / tp) * routed_experts_per_rank
+            else:
+                routed_params_per_rank = expert_param_size * routed_experts_per_rank
+            if use_tp_sharded:
+                shared_params_per_rank = (expert_param_size / tp) * shared_experts_per_rank
+            else:
+                shared_params_per_rank = expert_param_size * shared_experts_per_rank
+            expert_params_per_rank = routed_params_per_rank + shared_params_per_rank
+            apply_grad_time += self.apply_grad(int(expert_params_per_rank))
+            router_params_per_rank = d * self.moe_num_experts
+            apply_grad_time += self.apply_grad(int(router_params_per_rank)) # Router
 
         grad_shard = self.dp if (self.zero_stage >= 2 and self.dp > 1) else 1
         if grad_shard > 1:
             apply_grad_time /= grad_shard
 
         return apply_grad_time
-
-    def get_embedding_apply_grad_llm(self, hidden_dim, vocab_size):
-        """apply-grad time for the parameters the FIRST pipeline stage owns
-        beyond its transformer layers, i.e. the input embedding table.
-
-        BUG_LEDGER 12. :meth:`get_data_parallel_reduction_llm` prices transformer
-        layers ONLY, so the embedding (stage 0) and the vocab projection (last
-        stage) received no weight-update time at all — while their gradients
-        WERE all-reduced (``embedding_size`` / ``softmax_size``). The model
-        reduced gradients it never applied.
-
-        Per-rank, ``/tp``: the embedding is vocab-parallel, which is what the
-        authoritative census says (``_param_stats_per_rank``:
-        ``embedding_params = vocab_size * hidden_dim / tp``). Ledger 10d's
-        "unsharded vocab projection" simplification is about where the softmax
-        GEMM is PLACED, not about how many parameters a rank owns; the two legs
-        are independent and this one has a single unambiguous answer already in
-        the file.
-        """
-        params, _ = self._embedding_softmax_params_per_rank(hidden_dim, vocab_size)
-        return self._apply_grad_sharded(params)
-
-    def get_softmax_apply_grad_llm(self, hidden_dim, vocab_size):
-        """apply-grad time for the output (vocab) projection — the LAST stage.
-
-        See :meth:`get_embedding_apply_grad_llm`. Zero when the embeddings are
-        tied, because then the last stage's projection IS stage 0's table and
-        charging both would double-count the same parameters.
-        """
-        _, params = self._embedding_softmax_params_per_rank(hidden_dim, vocab_size)
-        return self._apply_grad_sharded(params)
-
-    def _apply_grad_sharded(self, params: float) -> float:
-        if params <= 0:
-            return 0.0
-        t = self.apply_grad(int(params))
-        grad_shard = self.dp if (self.zero_stage >= 2 and self.dp > 1) else 1
-        return t / grad_shard if grad_shard > 1 else t
-
-    def _embedding_softmax_params_per_rank(
-        self, hidden_dim: int, vocab_size: int
-    ) -> Tuple[float, float]:
-        """``(embedding, output_projection)`` per-rank parameter counts.
-
-        Deliberately the SAME expressions as ``_param_stats_per_rank``'s
-        ``embedding_params`` / ``output_params`` (``train_timing.py:798-812``),
-        including the ViT branch and the ``tied_embeddings`` / ``disable_*``
-        cases, so the apply-grad term and the memory census can never disagree
-        about how many parameters a rank owns.
-        """
-        if getattr(self, "disable_embedding_unembedding", False):
-            return 0.0, 0.0
-        if self._is_vit_model():
-            embedding = float(
-                llm_util.vit_patch_embed_param_count(
-                    hidden_dim=hidden_dim,
-                    patch_size=self.patch_size,
-                    in_chans=self.in_chans,
-                )
-            )
-            output = float(
-                llm_util.vit_head_param_count(
-                    hidden_dim=hidden_dim,
-                    num_classes=getattr(self, "num_classes", 0),
-                )
-            )
-            return embedding, output
-        embedding = float(vocab_size) * float(hidden_dim) / float(max(1, int(self.tp)))
-        output = 0.0 if self.tied_embeddings else embedding
-        return embedding, output
-
-
+    
     def _combine_mem(self, *args):
             combined = {}
             for d in args:
@@ -3201,700 +2304,9 @@ class TimeCalculationLLM(TimeCalculation):
             return {f"L{i}": float(v) for i, v in enumerate(arr)}
         return {}
 
-    def _mem_levels_to_list(self, arr: Any) -> List[int]:
-        levels = self._mem_levels(arr)
-        return [
-            int(math.ceil(float(levels.get(f"L{i}", 0.0) or 0.0)))
-            for i in range(self.num_levels)
-        ]
-
-    def _mla_component_output_elements(
-        self,
-        gemm: Tuple[int, ...],
-        gemm_type: GemmType,
-        *,
-        visible_cp: bool = False,
-    ) -> int:
-        spec = self._shard_gemm_descriptor(gemm, gemm_type)
-        elements = spec.output_elements()
-        if visible_cp and self.cp > 1:
-            elements *= int(self.cp)
-        return int(elements)
-
-    def _mla_query_state_bytes(self, gemm_shapes: Dict[str, Tuple[int, ...]], precision_bytes: int) -> int:
-        if "Q_absorb" in gemm_shapes:
-            score_spec = self._shard_gemm_descriptor(
-                gemm_shapes["attention_score"],
-                GemmType.ATTENTION_SCORE,
-            )
-            elements = int(score_spec.shard_batch * score_spec.shard_m * score_spec.k)
-        elif "U_proj_q" in gemm_shapes:
-            elements = self._mla_component_output_elements(
-                gemm_shapes["U_proj_q"],
-                GemmType.QKV,
-            )
-        else:
-            score_spec = self._shard_gemm_descriptor(
-                gemm_shapes["attention_score"],
-                GemmType.ATTENTION_SCORE,
-            )
-            elements = int(score_spec.shard_batch * score_spec.shard_m * score_spec.k)
-        return int(math.ceil(float(elements) * float(precision_bytes)))
-
-    def _mla_cache_state_bytes(
-        self,
-        gemm_shapes: Dict[str, Tuple[int, ...]],
-        precision_bytes: int,
-        *,
-        visible_cp: bool,
-    ) -> int:
-        """Return expanded MLA K/V state bytes used by local attention execution."""
-        if "U_proj_kv" in gemm_shapes:
-            score_spec = self._shard_gemm_descriptor(
-                gemm_shapes["attention_score"],
-                GemmType.ATTENTION_SCORE,
-            )
-            output_spec = self._shard_gemm_descriptor(
-                gemm_shapes["attention_output"],
-                GemmType.ATTENTION_OUTPUT,
-            )
-            key_tokens = score_spec.n if visible_cp else score_spec.shard_n
-            value_tokens = output_spec.k if visible_cp else output_spec.shard_k
-            elements = int(
-                (score_spec.shard_batch * key_tokens * score_spec.k)
-                + (output_spec.shard_batch * value_tokens * output_spec.n)
-            )
-        else:
-            elements = self._mla_component_output_elements(
-                gemm_shapes["D_proj_kv"],
-                GemmType.MLA_DOWN_PROJ,
-                visible_cp=visible_cp,
-            )
-        return int(math.ceil(float(elements) * float(precision_bytes)))
-
-    def _mla_latent_state_bytes(
-        self,
-        gemm_shapes: Dict[str, Tuple[int, ...]],
-        precision_bytes: int,
-        *,
-        visible_cp: bool,
-    ) -> int:
-        """Return latent MLA KV-state bytes used for CP communication."""
-        elements = self._mla_component_output_elements(
-            gemm_shapes["D_proj_kv"],
-            GemmType.MLA_DOWN_PROJ,
-            visible_cp=visible_cp,
-        )
-        return int(math.ceil(float(elements) * float(precision_bytes)))
-
-    def _mla_attention_ctx_bytes(
-        self,
-        gemm_shapes: Dict[str, Tuple[int, ...]],
-        precision_bytes: int,
-    ) -> int:
-        elements = self._mla_component_output_elements(
-            gemm_shapes["attention_output"],
-            GemmType.ATTENTION_OUTPUT,
-        )
-        return int(math.ceil(float(elements) * float(precision_bytes)))
-
-    def _mla_component_forward_stats(
-        self,
-        gemm: Tuple[int, ...],
-        name: str,
-        gemm_type: GemmType,
-    ) -> Tuple[float, float, Dict[str, float]]:
-        batch, m, k, n = self._expand_gemm_descriptor(gemm)
-        if batch <= 0 or m <= 0 or k <= 0 or n <= 0:
-            return 0.0, 0.0, {}
-        shard_spec = self._shard_gemm_descriptor(gemm, gemm_type)
-        _, _, _, mem_accesses = self.get_gemm_time(
-            shard_spec.shard_m,
-            shard_spec.shard_k,
-            shard_spec.shard_n,
-            name,
-            disable_overhead=True,
-        )
-        local_flops = (
-            2.0
-            * float(shard_spec.shard_batch)
-            * float(shard_spec.shard_m)
-            * float(shard_spec.shard_k)
-            * float(shard_spec.shard_n)
-        )
-        global_flops = 2.0 * float(batch) * float(m) * float(k) * float(n)
-        return local_flops, global_flops, self._scale_mem_accesses(
-            mem_accesses,
-            int(shard_spec.shard_batch),
-        )
-
-    def _mla_component_backward_stats(
-        self,
-        gemm: Tuple[int, ...],
-        name: str,
-        gemm_type: GemmType,
-    ) -> Tuple[float, float, Dict[str, float]]:
-        batch, m, k, n = self._expand_gemm_descriptor(gemm)
-        if batch <= 0 or m <= 0 or k <= 0 or n <= 0:
-            return 0.0, 0.0, {}
-        shard_spec = self._shard_gemm_descriptor(gemm, gemm_type)
-        _, _, _, grad_act_mem = self.get_gemm_time(
-            shard_spec.shard_m,
-            shard_spec.shard_n,
-            shard_spec.shard_k,
-            f"{name}_grad_act",
-            disable_overhead=True,
-        )
-        _, _, _, grad_wt_mem = self.get_gemm_time(
-            shard_spec.shard_k,
-            shard_spec.shard_m,
-            shard_spec.shard_n,
-            f"{name}_grad_wt",
-            disable_overhead=True,
-        )
-        local_flops = (
-            4.0
-            * float(shard_spec.shard_batch)
-            * float(shard_spec.shard_m)
-            * float(shard_spec.shard_k)
-            * float(shard_spec.shard_n)
-        )
-        global_flops = 4.0 * float(batch) * float(m) * float(k) * float(n)
-        return (
-            local_flops,
-            global_flops,
-            self._combine_mem(
-                self._scale_mem_accesses(grad_act_mem, int(shard_spec.shard_batch)),
-                self._scale_mem_accesses(grad_wt_mem, int(shard_spec.shard_batch)),
-            ),
-        )
-
-    def _mla_reduce_kind_for_tp(self) -> Optional[CollectiveType]:
-        mode = self.get_parallelism_mode()
-        if mode == ParallelismMode.TENSOR:
-            return ALL_REDUCE
-        if mode in (ParallelismMode.TENSOR_SEQUENCE, ParallelismMode.TENSOR_CONTEXT_HYBRID):
-            return REDUCE_SCATTER
-        return None
-
-    def _mla_collective_time(
-        self,
-        *,
-        kind: Optional[CollectiveType],
-        size_bytes: int,
-        participants: int,
-        axis: Optional[str],
-        name: str,
-    ) -> float:
-        size_bytes = int(math.ceil(float(size_bytes or 0.0)))
-        participants = int(participants or 0)
-        if kind is None or size_bytes <= 0 or participants <= 1:
-            return 0.0
-        return self.network_model.collective(
-            kind=kind,
-            size_bytes=size_bytes,
-            participants=participants,
-            ib=self.links["tp"].bandwidth,
-            ll=self.links["tp"].latency,
-            local_bytes=0,
-            debug_label=name,
-            axis=axis,
-        )
-
-    def _mla_projection_forward_comm(self, gemm_shapes: Dict[str, Tuple[int, ...]], *, decode: bool) -> Tuple[int, float]:
-        mode = self.get_parallelism_mode()
-        if mode not in (ParallelismMode.CONTEXT, ParallelismMode.TENSOR_CONTEXT_HYBRID):
-            return 0, 0.0
-        size_bytes = (
-            self._mla_query_state_bytes(gemm_shapes, self.precision.activations)
-            if decode
-            else self._mla_latent_state_bytes(
-                gemm_shapes,
-                self.precision.activations,
-                visible_cp=True,
-            )
-        )
-        comm_time = self._mla_collective_time(
-            kind=ALL_GATHER,
-            size_bytes=size_bytes,
-            participants=int(self.cp),
-            axis="cp",
-            name="mla_qkv_proj_cp_f",
-        )
-        return size_bytes, comm_time
-
-    def _mla_projection_backward_comm(self, gemm_shapes: Dict[str, Tuple[int, ...]]) -> Tuple[int, float]:
-        kind = self._mla_reduce_kind_for_tp()
-        if kind is None:
-            return 0, 0.0
-        d_proj_q_spec = self._shard_gemm_descriptor(gemm_shapes["D_proj_q"], GemmType.MLA_DOWN_PROJ)
-        # Megatron's kv_down projection emits both the latent KV slice and the
-        # RoPE-bearing slice, so the TP reduction on the replicated down-proj
-        # branch must include gradients for q_lora_rank + kv_lora_rank + rope.
-        size_bytes = int(
-            math.ceil(
-                float(self.precision.grad_communication)
-                * float(d_proj_q_spec.shard_m)
-                * float(d_proj_q_spec.shard_batch)
-                * float(
-                    int(self.q_lora_rank)
-                    + int(self.kv_lora_rank)
-                    + int(self.qk_rope_head_dim)
-                )
-            )
-        )
-        comm_time = self._mla_collective_time(
-            kind=kind,
-            size_bytes=size_bytes,
-            participants=int(self.tp),
-            axis="tp",
-            name="mla_qkv_proj_tp_b",
-        )
-        return size_bytes, comm_time
-
-    def _mla_attention_backward_comm(self, gemm_shapes: Dict[str, Tuple[int, ...]]) -> Tuple[int, float]:
-        mode = self.get_parallelism_mode()
-        if mode not in (ParallelismMode.CONTEXT, ParallelismMode.TENSOR_CONTEXT_HYBRID):
-            return 0, 0.0
-        size_bytes = self._mla_latent_state_bytes(
-            gemm_shapes,
-            self.precision.grad_communication,
-            visible_cp=True,
-        )
-        comm_time = self._mla_collective_time(
-            kind=REDUCE_SCATTER,
-            size_bytes=size_bytes,
-            participants=int(self.cp),
-            axis="cp",
-            name="mla_attention_cp_b",
-        )
-        return size_bytes, comm_time
-
-    def _mla_output_forward_comm(self, gemm_shapes: Dict[str, Tuple[int, ...]]) -> Tuple[int, float]:
-        kind = self._mla_reduce_kind_for_tp()
-        if kind is None:
-            return 0, 0.0
-        spec = self._shard_gemm_descriptor(gemm_shapes["output_proj"], GemmType.OUT_PROJ)
-        size_bytes = int(
-            math.ceil(
-                float(self.precision.activations)
-                * float(spec.batch)
-                * float(spec.shard_m)
-                * float(spec.n)
-            )
-        )
-        comm_time = self._mla_collective_time(
-            kind=kind,
-            size_bytes=size_bytes,
-            participants=int(self.tp),
-            axis="tp",
-            name="mla_output_proj_tp_f",
-        )
-        return size_bytes, comm_time
-
-    def _mla_output_backward_comm(self, gemm_shapes: Dict[str, Tuple[int, ...]]) -> Tuple[int, float]:
-        mode = self.get_parallelism_mode()
-        if mode not in (ParallelismMode.CONTEXT, ParallelismMode.TENSOR_CONTEXT_HYBRID):
-            return 0, 0.0
-        size_bytes = self._mla_latent_state_bytes(
-            gemm_shapes,
-            self.precision.activations,
-            visible_cp=True,
-        )
-        comm_time = self._mla_collective_time(
-            kind=ALL_GATHER,
-            size_bytes=size_bytes,
-            participants=int(self.cp),
-            axis="cp",
-            name="mla_output_proj_cp_b",
-        )
-        return size_bytes, comm_time
-
-    def _mla_composite_direction(
-        self,
-        *,
-        stage_name: str,
-        components: Sequence[Tuple[str, Tuple[int, ...], GemmType]],
-        backward: bool,
-        grad_accum_elems: int = 0,
-        comm_bytes: int = 0,
-        comm_time: float = 0.0,
-        extra_local_flops: float = 0.0,
-        extra_global_flops: float = 0.0,
-        memory_override: Optional[Dict[str, float]] = None,
-    ) -> DirectionTiming:
-        total_global_flops = 0.0
-        total_local_flops = 0.0
-        total_mem: Dict[str, float] = {}
-        for component_name, gemm, gemm_type in components:
-            if backward:
-                local_flops, global_flops, mem_accesses = self._mla_component_backward_stats(
-                    gemm,
-                    component_name,
-                    gemm_type,
-                )
-            else:
-                local_flops, global_flops, mem_accesses = self._mla_component_forward_stats(
-                    gemm,
-                    component_name,
-                    gemm_type,
-                )
-            total_local_flops += local_flops
-            total_global_flops += global_flops
-            total_mem = self._combine_mem(total_mem, mem_accesses)
-        total_local_flops += float(extra_local_flops)
-        total_global_flops += float(extra_global_flops)
-        if memory_override is not None:
-            total_mem = dict(memory_override)
-
-        compute_time = 0.0
-        if total_local_flops > 0.0:
-            compute_time = self.roofline(
-                total_local_flops,
-                self._mem_levels_to_list(total_mem),
-                name=stage_name,
-            ) + self.O
-        if backward and grad_accum_elems > 0:
-            compute_time += self._grad_accum_time(int(grad_accum_elems), f"{stage_name}_grad_accum")
-
-        return DirectionTiming(
-            compute_time=compute_time,
-            comm_time=float(comm_time or 0.0),
-            comm_bytes=int(math.ceil(float(comm_bytes or 0.0))),
-            flops=total_global_flops,
-            memory_accesses=dict(total_mem),
-        )
-
-    def _mla_softmax_direction(
-        self,
-        gemm: Tuple[int, ...],
-        *,
-        backward: bool,
-        name: str,
-    ) -> DirectionTiming:
-        batch, m, _, n = self._expand_gemm_descriptor(gemm)
-        elements = math.ceil(float(batch) * float(m) * float(n) / float(max(1, self.tp * self.cp)))
-        if backward:
-            flops = float(elements) * float(SOFTMAX_BACKWARD_FLOPS_PER_ELEMENT + 1)
-            mem_bytes = float(self.precision.activations) * float(elements) * float(
-                SOFTMAX_BACKWARD_MEM_ACCESSES
-            )
-        else:
-            flops = float(elements) * float(SOFTMAX_FORWARD_FLOPS_PER_ELEMENT + 1)
-            mem_bytes = float(self.precision.activations) * float(elements) * float(
-                SOFTMAX_FORWARD_MEM_ACCESSES
-            )
-        compute_time = self.roofline(
-            flops,
-            mem_bytes,
-            name=name,
-            mem_level=self.num_levels - 1,
-        ) + self.O
-        return DirectionTiming(
-            compute_time=compute_time,
-            comm_time=0.0,
-            comm_bytes=0,
-            flops=flops,
-            memory_accesses=dict(self._mem_levels(mem_bytes)),
-        )
-
-    def _mla_param_stage_sizes(self, hidden_dim: int) -> Dict[str, int]:
-        return llm_util.mla_attention_param_groups(
-            hidden_dim,
-            self.num_heads,
-            self.q_lora_rank,
-            self.kv_lora_rank,
-            self.qk_nope_head_dim,
-            self.qk_rope_head_dim,
-            self.v_head_dim,
-        )
-
-    def _build_mla_qkv_projection_timing(
-        self,
-        gemm_shapes: Dict[str, Tuple[int, ...]],
-        *,
-        include_backward: bool,
-        hidden_dim: int,
-        decode: bool = False,
-    ) -> OperationTiming:
-        components = [
-            ("mla_d_proj_q", gemm_shapes["D_proj_q"], GemmType.MLA_DOWN_PROJ),
-            ("mla_d_proj_kv", gemm_shapes["D_proj_kv"], GemmType.MLA_DOWN_PROJ),
-            ("mla_u_proj_q", gemm_shapes["U_proj_q"], GemmType.QKV),
-        ]
-        if "U_proj_kv" in gemm_shapes:
-            components.append(("mla_u_proj_kv", gemm_shapes["U_proj_kv"], GemmType.QKV))
-        if "Q_absorb" in gemm_shapes:
-            components.append(("mla_q_absorb", gemm_shapes["Q_absorb"], GemmType.QKV))
-        forward_comm_bytes, forward_comm_time = self._mla_projection_forward_comm(
-            gemm_shapes,
-            decode=decode,
-        )
-        forward = self._mla_composite_direction(
-            stage_name="mla_qkv_proj_f",
-            components=tuple(components),
-            backward=False,
-            comm_bytes=forward_comm_bytes,
-            comm_time=forward_comm_time,
-        )
-        backward_dir = DirectionTiming(compute_time=0.0, comm_time=0.0, comm_bytes=0)
-        if include_backward:
-            backward_comm_bytes, backward_comm_time = self._mla_projection_backward_comm(gemm_shapes)
-            backward_dir = self._mla_composite_direction(
-                stage_name="mla_qkv_proj_b",
-                components=tuple(components),
-                backward=True,
-                grad_accum_elems=self._mla_param_stage_sizes(hidden_dim)["projection_stage"],
-                comm_bytes=backward_comm_bytes,
-                comm_time=backward_comm_time,
-            )
-        return OperationTiming("qkv_proj", forward=forward, backward=backward_dir)
-
-    def _build_mla_attention_timings(
-        self,
-        gemm_shapes: Dict[str, Tuple[int, ...]],
-        *,
-        include_backward: bool,
-        hidden_dim: int,
-        decode: bool = False,
-    ) -> Dict[str, OperationTiming]:
-        score_components = (
-            ("mla_attention_score", gemm_shapes["attention_score"], GemmType.ATTENTION_SCORE),
-        )
-        output_components = (
-            ("mla_attention_output", gemm_shapes["attention_output"], GemmType.ATTENTION_OUTPUT),
-        )
-
-        # RAPID follows the repo-wide inference rule that flash attention is a
-        # prefill/training optimization only. MLA decode does not model
-        # FlashMLA; decode always stays on the non-flash attention path.
-        flash_enabled = bool(self.flash_attention) and not decode
-
-        score_forward_mem = None
-        score_backward_mem = None
-        output_forward_mem = None
-        output_backward_mem = None
-        flash_recompute_local_flops = 0.0
-        flash_recompute_global_flops = 0.0
-        flash_softmax_recompute = 0.0
-        if flash_enabled:
-            score_forward_mem = self._mem_levels(
-                self._mla_query_state_bytes(gemm_shapes, self.precision.activations)
-                + self._mla_cache_state_bytes(
-                    gemm_shapes,
-                    self.precision.activations,
-                    visible_cp=True,
-                )
-            )
-            score_backward_mem = self._mem_levels(
-                self._mla_query_state_bytes(gemm_shapes, self.precision.activations)
-                + (2 * self._mla_cache_state_bytes(
-                    gemm_shapes,
-                    self.precision.activations,
-                    visible_cp=True,
-                ))
-            )
-            output_forward_mem = self._mem_levels(
-                self._mla_attention_ctx_bytes(gemm_shapes, self.precision.activations)
-            )
-            output_backward_mem = self._mem_levels(
-                2 * self._mla_attention_ctx_bytes(gemm_shapes, self.precision.activations)
-            )
-            if include_backward and not self.full_recomputation:
-                for component_name, gemm, gemm_type in score_components:
-                    local_flops, global_flops, _ = self._mla_component_forward_stats(
-                        gemm,
-                        f"{component_name}_flash_recompute",
-                        gemm_type,
-                    )
-                    flash_recompute_local_flops += local_flops
-                    flash_recompute_global_flops += global_flops
-                batch, m, _, n = self._expand_gemm_descriptor(gemm_shapes["attention_score"])
-                flash_softmax_recompute = float(
-                    math.ceil(float(batch) * float(m) * float(n) / float(max(1, self.tp * self.cp)))
-                ) * float(SOFTMAX_FORWARD_FLOPS_PER_ELEMENT + 1)
-
-        backward_comm_bytes = 0
-        backward_comm_time = 0.0
-        if include_backward:
-            backward_comm_bytes, backward_comm_time = self._mla_attention_backward_comm(gemm_shapes)
-
-        attention_score_forward = self._mla_composite_direction(
-            stage_name="mla_attention_score_f",
-            components=score_components,
-            backward=False,
-            memory_override=score_forward_mem,
-        )
-        attention_score_backward = DirectionTiming(compute_time=0.0, comm_time=0.0, comm_bytes=0)
-        if include_backward:
-            attention_score_backward = self._mla_composite_direction(
-                stage_name="mla_attention_score_b",
-                components=score_components,
-                backward=True,
-                grad_accum_elems=0,
-                comm_bytes=backward_comm_bytes,
-                comm_time=backward_comm_time,
-                extra_local_flops=flash_recompute_local_flops,
-                extra_global_flops=flash_recompute_global_flops,
-                memory_override=score_backward_mem,
-            )
-
-        softmax_forward = self._mla_softmax_direction(
-            gemm_shapes["attention_score"],
-            backward=False,
-            name="mla_attention_scale_softmax_f",
-        )
-        softmax_backward = DirectionTiming(compute_time=0.0, comm_time=0.0, comm_bytes=0)
-        if include_backward:
-            softmax_backward = self._mla_softmax_direction(
-                gemm_shapes["attention_score"],
-                backward=True,
-                name="mla_attention_scale_softmax_b",
-            )
-            if flash_enabled and not self.full_recomputation:
-                batch, m, _, n = self._expand_gemm_descriptor(gemm_shapes["attention_score"])
-                local_elements = math.ceil(
-                    float(batch) * float(m) * float(n) / float(max(1, self.tp * self.cp))
-                )
-                flash_softmax_recompute_time = self.roofline(
-                    flash_softmax_recompute,
-                    float(self.precision.activations)
-                    * float(local_elements)
-                    * float(SOFTMAX_FORWARD_MEM_ACCESSES),
-                    name="mla_attention_scale_softmax_recompute_b",
-                    mem_level=self.num_levels - 1,
-                ) + self.O
-                softmax_backward = DirectionTiming(
-                    compute_time=softmax_backward.compute_time + flash_softmax_recompute_time,
-                    comm_time=softmax_backward.comm_time,
-                    comm_bytes=softmax_backward.comm_bytes,
-                    flops=softmax_backward.flops + flash_softmax_recompute,
-                    memory_accesses=dict(
-                        self._combine_mem(
-                            softmax_backward.memory_accesses,
-                            self._mem_levels(
-                                float(self.precision.activations)
-                                * float(local_elements)
-                                * float(SOFTMAX_FORWARD_MEM_ACCESSES)
-                            ),
-                        )
-                    ),
-                )
-
-        attention_output_forward = self._mla_composite_direction(
-            stage_name="mla_attention_output_f",
-            components=output_components,
-            backward=False,
-            memory_override=output_forward_mem,
-        )
-        attention_output_backward = DirectionTiming(compute_time=0.0, comm_time=0.0, comm_bytes=0)
-        if include_backward:
-            attention_output_backward = self._mla_composite_direction(
-                stage_name="mla_attention_output_b",
-                components=output_components,
-                backward=True,
-                grad_accum_elems=self._mla_param_stage_sizes(hidden_dim)["attention_stage"],
-                memory_override=output_backward_mem,
-            )
-
-        attention_forward_mem = self._combine_mem(
-            attention_score_forward.memory_accesses,
-            softmax_forward.memory_accesses,
-            attention_output_forward.memory_accesses,
-        )
-        attention_forward = DirectionTiming(
-            compute_time=(
-                attention_score_forward.compute_time
-                + softmax_forward.compute_time
-                + attention_output_forward.compute_time
-            ),
-            comm_time=attention_score_forward.comm_time,
-            comm_bytes=attention_score_forward.comm_bytes,
-            flops=(
-                attention_score_forward.flops
-                + softmax_forward.flops
-                + attention_output_forward.flops
-            ),
-            memory_accesses=dict(self._mem_levels(attention_forward_mem)),
-        )
-        attention_backward = DirectionTiming(compute_time=0.0, comm_time=0.0, comm_bytes=0)
-        if include_backward:
-            attention_backward_mem = self._combine_mem(
-                attention_score_backward.memory_accesses,
-                softmax_backward.memory_accesses,
-                attention_output_backward.memory_accesses,
-            )
-            attention_backward = DirectionTiming(
-                compute_time=(
-                    attention_score_backward.compute_time
-                    + softmax_backward.compute_time
-                    + attention_output_backward.compute_time
-                ),
-                comm_time=attention_score_backward.comm_time,
-                comm_bytes=attention_score_backward.comm_bytes,
-                flops=(
-                    attention_score_backward.flops
-                    + softmax_backward.flops
-                    + attention_output_backward.flops
-                ),
-                memory_accesses=dict(self._mem_levels(attention_backward_mem)),
-            )
-
-        return {
-            "attention_score": OperationTiming(
-                "attention_score",
-                forward=attention_score_forward,
-                backward=attention_score_backward,
-            ),
-            "attention_scale_softmax": OperationTiming(
-                "attention_scale_softmax",
-                forward=softmax_forward,
-                backward=softmax_backward,
-            ),
-            "attention_output": OperationTiming(
-                "attention_output",
-                forward=attention_output_forward,
-                backward=attention_output_backward,
-            ),
-            "attention": OperationTiming(
-                "attention",
-                forward=attention_forward,
-                backward=attention_backward,
-            ),
-        }
-
-    def _build_mla_output_projection_timing(
-        self,
-        gemm_shapes: Dict[str, Tuple[int, ...]],
-        *,
-        include_backward: bool,
-        hidden_dim: int,
-    ) -> OperationTiming:
-        components = []
-        if "U_proj_v" in gemm_shapes:
-            components.append(("mla_u_proj_v", gemm_shapes["U_proj_v"], GemmType.QKV))
-        components.append(("mla_output_proj", gemm_shapes["output_proj"], GemmType.OUT_PROJ))
-        forward_comm_bytes, forward_comm_time = self._mla_output_forward_comm(gemm_shapes)
-        forward = self._mla_composite_direction(
-            stage_name="mla_output_proj_f",
-            components=tuple(components),
-            backward=False,
-            comm_bytes=forward_comm_bytes,
-            comm_time=forward_comm_time,
-        )
-        backward_dir = DirectionTiming(compute_time=0.0, comm_time=0.0, comm_bytes=0)
-        if include_backward:
-            backward_comm_bytes, backward_comm_time = self._mla_output_backward_comm(gemm_shapes)
-            backward_dir = self._mla_composite_direction(
-                stage_name="mla_output_proj_b",
-                components=tuple(components),
-                backward=True,
-                grad_accum_elems=self._mla_param_stage_sizes(hidden_dim)["output_stage"],
-                comm_bytes=backward_comm_bytes,
-                comm_time=backward_comm_time,
-            )
-        return OperationTiming("output_proj", forward=forward, backward=backward_dir)
-
+    # TODO TODO:
+    # we need a significant refactor here. The comm sizes are ingested in a weird way and never used. Instead we use old precomputed sizes.
+    # FIX at some point!
     def compute_all_gemm_and_node_times(
         self,
         batch_size,
@@ -3906,6 +2318,7 @@ class TimeCalculationLLM(TimeCalculation):
         intermediate_size,
         num_SMs,
         use_moe_override: Optional[bool] = None,
+        attention_window: Optional[int] = None,  # None = global layer; w = local layer
     ):
         """Compute latency for all GEMM operations and node breakdown times."""
 
@@ -3921,19 +2334,6 @@ class TimeCalculationLLM(TimeCalculation):
                 moe_intermediate_size=intermediate_size,
                 model_type=self.model_type,
                 head_dim=getattr(self, "head_dim", None),
-                attention_type=getattr(self, "attention_type", "mha"),
-                q_lora_rank=getattr(self, "q_lora_rank", None),
-                kv_lora_rank=getattr(self, "kv_lora_rank", None),
-                qk_nope_head_dim=getattr(self, "qk_nope_head_dim", None),
-                qk_rope_head_dim=getattr(self, "qk_rope_head_dim", None),
-                v_head_dim=getattr(self, "v_head_dim", None),
-                run_type=str(
-                    getattr(
-                        self,
-                        "run_type",
-                        getattr(getattr(self, "model", None), "run_type", "training"),
-                    )
-                ).lower(),
             )
 
         gemm_shapes = llm_util.process_gemm_shapes(
@@ -3954,15 +2354,16 @@ class TimeCalculationLLM(TimeCalculation):
         gemm_ffn1 = gemm_shapes["ffn1"]
         gemm_ffn2 = gemm_shapes["ffn2"]
         gemm_linear = gemm_shapes["linear"]
+
+        if attention_window is not None and not self.flash_attention:
+            # Local layer without flash: each query scores only min(S, w) keys, so shrink the key
+            # dimension (n of QK^T, k of PV) from S to w. Flash layers are handled in the kernel.
+            w_keys = int(attention_window)
+            b_, m_, k_, n_ = self._expand_gemm_descriptor(gemm_attention_score)
+            gemm_attention_score = (b_, m_, k_, min(n_, w_keys))
+            b_, m_, k_, n_ = self._expand_gemm_descriptor(gemm_attention_output)
+            gemm_attention_output = (b_, m_, min(k_, w_keys), n_)
         gemm_router = gemm_shapes["router"]
-        mla_attention = self.attention_type == "mla"
-        mla_include_backward = str(
-            getattr(
-                self,
-                "run_type",
-                getattr(getattr(self, "model", None), "run_type", "training"),
-            )
-        ).lower() != "inference"
 
         transformer_timings: Dict[str, OperationTiming] = {}
         moe_tokens_owner: Optional[int] = None
@@ -3980,52 +2381,27 @@ class TimeCalculationLLM(TimeCalculation):
             raise ValueError(f"Unsupported return length: {len(ret)}")
 
         # QKV
-        if mla_attention:
-            transformer_timings["qkv_proj"] = self._build_mla_qkv_projection_timing(
-                gemm_shapes,
-                include_backward=mla_include_backward,
-                hidden_dim=hidden_dim,
-            )
-        else:
-            qkv_proj_gemm_f, qkv_proj_reduction_f, qkv_proj_size_f, qkv_proj_flops_f, qkv_proj_mem_f = _extract_forward(
-                self.parallelism_gemm_forward(
-                    gemm_qkv_proj,
-                    "qkv_projection_f",
-                    gemm_type=GemmType.QKV,
-                )
-            )
-            qkv_proj_gemm_b, qkv_proj_reduction_b, qkv_proj_size_b = self.parallelism_gemm_backward(
-                gemm_qkv_proj,
-                "qkv_projection_b",
-                gemm_type=GemmType.QKV,
-            )
-            qkv_forward = DirectionTiming(
-                compute_time=qkv_proj_gemm_f,
-                comm_time=qkv_proj_reduction_f,
-                comm_bytes=int(qkv_proj_size_f or 0),
-                flops=qkv_proj_flops_f,
-                memory_accesses=dict(self._mem_levels(qkv_proj_mem_f)),
-            )
-            qkv_backward = DirectionTiming(
-                compute_time=qkv_proj_gemm_b,
-                comm_time=qkv_proj_reduction_b,
-                comm_bytes=int(qkv_proj_size_b or 0),
-            )
-            transformer_timings["qkv_proj"] = OperationTiming(
-                "qkv_proj",
-                forward=qkv_forward,
-                backward=qkv_backward,
-            )
+        qkv_proj_gemm_f, qkv_proj_reduction_f, qkv_proj_size_f, qkv_proj_flops_f, qkv_proj_mem_f = _extract_forward(
+            self.parallelism_gemm_forward(gemm_qkv_proj, "qkv_projection_f", gemm_type=GemmType.QKV)
+        )
+        qkv_proj_gemm_b, qkv_proj_reduction_b, qkv_proj_size_b = self.parallelism_gemm_backward(
+            gemm_qkv_proj, "qkv_projection_b", gemm_type=GemmType.QKV
+        )
+        qkv_forward = DirectionTiming(
+            compute_time=qkv_proj_gemm_f,
+            comm_time=qkv_proj_reduction_f,
+            comm_bytes=int(qkv_proj_size_f or 0),
+            flops=qkv_proj_flops_f,
+            memory_accesses=dict(self._mem_levels(qkv_proj_mem_f)),
+        )
+        qkv_backward = DirectionTiming(
+            compute_time=qkv_proj_gemm_b,
+            comm_time=qkv_proj_reduction_b,
+            comm_bytes=int(qkv_proj_size_b or 0),
+        )
+        transformer_timings["qkv_proj"] = OperationTiming("qkv_proj", forward=qkv_forward, backward=qkv_backward)
 
-        if mla_attention:
-            transformer_timings.update(
-                self._build_mla_attention_timings(
-                    gemm_shapes,
-                    include_backward=mla_include_backward,
-                    hidden_dim=hidden_dim,
-                )
-            )
-        elif not self.flash_attention:
+        if not self.flash_attention:
             attn_score_gemm_f, attn_score_reduction_f, attn_score_size_f, attn_score_flops_f, attn_score_mem_f = _extract_forward(
                 self.parallelism_gemm_forward(gemm_attention_score, "attention_score_f", gemm_type=GemmType.ATTENTION_SCORE)
             )
@@ -4130,6 +2506,7 @@ class TimeCalculationLLM(TimeCalculation):
                 num_heads,
                 kv_heads,
                 num_SMs,
+                window=attention_window,
             )
             attention_b, attention_gemm_b, attention_reduction_b, attention_size_b = self.flash_attention_kernel_backward(
                 batch_size,
@@ -4155,34 +2532,27 @@ class TimeCalculationLLM(TimeCalculation):
                 ),
             )
 
-        if mla_attention:
-            transformer_timings["output_proj"] = self._build_mla_output_projection_timing(
-                gemm_shapes,
-                include_backward=mla_include_backward,
-                hidden_dim=hidden_dim,
-            )
-        else:
-            out_proj_gemm_f, out_proj_reduction_f, out_proj_size_f, out_proj_flops_f, out_proj_mem_f = _extract_forward(
-                self.parallelism_gemm_forward(gemm_output_proj, "output_projection_f", gemm_type=GemmType.OUT_PROJ)
-            )
-            out_proj_gemm_b, out_proj_reduction_b, out_proj_size_b = self.parallelism_gemm_backward(
-                gemm_output_proj, "output_projection_b", gemm_type=GemmType.OUT_PROJ
-            )
-            transformer_timings["output_proj"] = OperationTiming(
-                "output_proj",
-                forward=DirectionTiming(
-                    compute_time=out_proj_gemm_f,
-                    comm_time=out_proj_reduction_f,
-                    comm_bytes=int(out_proj_size_f or 0),
-                    flops=out_proj_flops_f,
-                    memory_accesses=dict(self._mem_levels(out_proj_mem_f)),
-                ),
-                backward=DirectionTiming(
-                    compute_time=out_proj_gemm_b,
-                    comm_time=out_proj_reduction_b,
-                    comm_bytes=int(out_proj_size_b or 0),
-                ),
-            )
+        out_proj_gemm_f, out_proj_reduction_f, out_proj_size_f, out_proj_flops_f, out_proj_mem_f = _extract_forward(
+            self.parallelism_gemm_forward(gemm_output_proj, "output_projection_f", gemm_type=GemmType.OUT_PROJ)
+        )
+        out_proj_gemm_b, out_proj_reduction_b, out_proj_size_b = self.parallelism_gemm_backward(
+            gemm_output_proj, "output_projection_b", gemm_type=GemmType.OUT_PROJ
+        )
+        transformer_timings["output_proj"] = OperationTiming(
+            "output_proj",
+            forward=DirectionTiming(
+                compute_time=out_proj_gemm_f,
+                comm_time=out_proj_reduction_f,
+                comm_bytes=int(out_proj_size_f or 0),
+                flops=out_proj_flops_f,
+                memory_accesses=dict(self._mem_levels(out_proj_mem_f)),
+            ),
+            backward=DirectionTiming(
+                compute_time=out_proj_gemm_b,
+                comm_time=out_proj_reduction_b,
+                comm_bytes=int(out_proj_size_b or 0),
+            ),
+        )
         if not use_moe_layer: 
             ffn1_gemm_f, ffn1_reduction_f, ffn1_size_f, ffn1_flops_f, ffn1_mem_f = _extract_forward(
                 self.parallelism_gemm_forward(gemm_ffn1, "ffn_f", gemm_type=GemmType.FFN1)
@@ -4201,15 +2571,11 @@ class TimeCalculationLLM(TimeCalculation):
             allow_padding = self._moe_allow_padding()
             (
                 moe_tokens_owner,
-                moe_tokens_dispatched_balanced,
-                moe_tokens_local_balanced,
-                experts_per_rank,
-                _tokens_per_expert_balanced,
-            ) = self._moe_balanced_routed_tokens_per_expert(batch_size, seq_len, allow_padding=allow_padding)
-            moe_tokens_local = self._moe_apply_expert_imbalance(
-                moe_tokens_local_balanced,
-                experts_per_rank,
-            )
+                moe_tokens_dispatched,
+                moe_tokens_local,
+                _experts_per_rank,
+                _tokens_per_expert,
+            ) = self._moe_routed_tokens_per_expert(batch_size, seq_len, allow_padding=allow_padding)
             moe_tokens_shared = self._moe_tokens_shared(moe_tokens_owner)
             router_gemm_time_f , router_reduction_f, router_size_f, _, _ = _extract_forward(
                 self.get_router_f(gemm_router, gemm_ffn1, batch_size=batch_size, seq_len=seq_len)
@@ -4220,19 +2586,29 @@ class TimeCalculationLLM(TimeCalculation):
             moe_group = self._moe_routing_group()
             axis = "ep" if moe_group == self.ep else None
             dispatch_fwd_bytes = int(
-                math.ceil(self.precision.activations * moe_tokens_dispatched_balanced * hidden_dim)
+                math.ceil(self.precision.activations * moe_tokens_dispatched * hidden_dim)
             )
             dispatch_bwd_bytes = int(
-                math.ceil(self.precision.grad_communication * moe_tokens_dispatched_balanced * hidden_dim)
+                math.ceil(self.precision.grad_communication * moe_tokens_dispatched * hidden_dim)
             )
-            dispatch_fwd_time = self._moe_comm_time(
-                self._moe_comm_decomposition(dispatch_fwd_bytes, experts_per_rank),
-                debug_label="moe_dispatch_f",
+            dispatch_fwd_time = self.network_model.collective(
+                kind=ALL_TO_ALL,
+                size_bytes=dispatch_fwd_bytes,
+                participants=moe_group,
+                ib=self.links["ep"].bandwidth,
+                ll=self.links["ep"].latency,
+                local_bytes=0,
+                debug_label="moe_dispatch_f_all_to_all",
                 axis=axis,
             )
-            dispatch_bwd_time = self._moe_comm_time(
-                self._moe_comm_decomposition(dispatch_bwd_bytes, experts_per_rank),
-                debug_label="moe_dispatch_b",
+            dispatch_bwd_time = self.network_model.collective(
+                kind=ALL_TO_ALL,
+                size_bytes=dispatch_bwd_bytes,
+                participants=moe_group,
+                ib=self.links["ep"].bandwidth,
+                ll=self.links["ep"].latency,
+                local_bytes=0,
+                debug_label="moe_dispatch_b_all_to_all",
                 axis=axis,
             )
             ffn1_gemm_f, ffn1_reduction_f, ffn1_size_f, ffn1_flops_f, ffn1_mem_f = _extract_forward(
@@ -4253,14 +2629,24 @@ class TimeCalculationLLM(TimeCalculation):
                 seq_len=seq_len,
                 allow_padding=allow_padding,
             )
-            combine_fwd_time = self._moe_comm_time(
-                self._moe_comm_decomposition(dispatch_fwd_bytes, experts_per_rank),
-                debug_label="moe_combine_f",
+            combine_fwd_time = self.network_model.collective(
+                kind=ALL_TO_ALL,
+                size_bytes=dispatch_fwd_bytes,
+                participants=moe_group,
+                ib=self.links["ep"].bandwidth,
+                ll=self.links["ep"].latency,
+                local_bytes=0,
+                debug_label="moe_combine_f_all_to_all",
                 axis=axis,
             )
-            combine_bwd_time = self._moe_comm_time(
-                self._moe_comm_decomposition(dispatch_bwd_bytes, experts_per_rank),
-                debug_label="moe_combine_b",
+            combine_bwd_time = self.network_model.collective(
+                kind=ALL_TO_ALL,
+                size_bytes=dispatch_bwd_bytes,
+                participants=moe_group,
+                ib=self.links["ep"].bandwidth,
+                ll=self.links["ep"].latency,
+                local_bytes=0,
+                debug_label="moe_combine_b_all_to_all",
                 axis=axis,
             )
             ffn2_gemm_f, ffn2_reduction_f, ffn2_size_f, ffn2_flops_f, ffn2_mem_f = _extract_forward(
@@ -4355,20 +2741,8 @@ class TimeCalculationLLM(TimeCalculation):
             ),
         )
 
-        embedding_f, embedding_mem = self.get_embedding_f(
-            vocab_size=vocab_size,
-            seq_len=seq_len,
-            hidden_dim=hidden_dim,
-        )
-        embedding_b = self.get_embedding_b(
-            vocab_size=vocab_size,
-            seq_len=seq_len,
-            hidden_dim=hidden_dim,
-        )
-        if self.disable_embedding_unembedding:
-            embedding_f = 0.0
-            embedding_b = 0.0
-            embedding_mem = {}
+        embedding_f, embedding_mem = self.get_embedding_f(vocab_size=vocab_size, seq_len=seq_len, hidden_dim=hidden_dim)
+        embedding_b = self.get_embedding_b(vocab_size=vocab_size, seq_len=seq_len, hidden_dim=hidden_dim)
         transformer_timings["embedding"] = OperationTiming(
             "embedding",
             forward=DirectionTiming(
@@ -4452,7 +2826,7 @@ class TimeCalculationLLM(TimeCalculation):
             if tokens_shared > 0:
                 ffn1_activation_shape_shared = (tokens_shared, ffn1_spec.k, ffn1_n)
 
-        if self._uses_gated_mlp():
+        if llm_util.is_llama_style(self.model_type):
             act_f = self.get_swiglu_f(tensor_shape=ffn1_activation_shape)
             act_b = self.get_swiglu_b(tensor_shape=ffn1_activation_shape)
             if ffn1_activation_shape_shared is not None:
@@ -4471,16 +2845,7 @@ class TimeCalculationLLM(TimeCalculation):
         )
 
         linear_softmax_f, linear_softmax_mem = self.get_linear_softmax_f(gemm=gemm_linear)
-        # Inference builds execution graphs with include_transformer_backward=False,
-        # so the (very expensive at large batch*seq) unembedding backward GEMM time
-        # is never consumed. Skip it, mirroring the mla_include_backward gating above.
-        linear_softmax_b = (
-            self.get_linear_softmax_b(gemm=gemm_linear) if mla_include_backward else 0.0
-        )
-        if self.disable_embedding_unembedding:
-            linear_softmax_f = 0.0
-            linear_softmax_b = 0.0
-            linear_softmax_mem = {}
+        linear_softmax_b = self.get_linear_softmax_b(gemm=gemm_linear)
         transformer_timings["linear_softmax"] = OperationTiming(
             "linear_softmax",
             forward=DirectionTiming(
@@ -4589,56 +2954,34 @@ class TimeCalculationLLM(TimeCalculation):
         zero3_softmax_gather_bytes: float = 0.0,
     ) -> Dict[str, Dict[str, Any]]:
         grad_collective = REDUCE_SCATTER if (self.zero_stage >= 2 and self.dp > 1) else ALL_REDUCE
-        def _dp_comm_flag(required_every_cycle: bool) -> Dict[str, bool]:
-            return {"ga_required_every_cycle": bool(required_every_cycle)}
-
-        # BUG_LEDGER 19 — the gradient reduction group is dp x cp, not dp.
-        # CP ranks hold REPLICATED parameters (`layer_params_per_rank` divides by
-        # tp only) and compute PARTIAL gradients: `_shard_gemm_descriptor` under
-        # ParallelismMode.CONTEXT sets `shard_m = ceil(m / cp)` for EVERY gemm
-        # type, including QKV/FFN1/FFN2/OUT_PROJ. Partial contributions that are
-        # never summed are not a modeling simplification, they are a wrong
-        # gradient -- and the only cp-axis collectives in the model
-        # (COMMUNICATION_RULES) are ring-attention ACTIVATION collectives, which
-        # reduce dL/dx, not dL/dW. Megatron reduces over the DP x CP group.
-        # The composite axis is DECLARED here; nothing downstream may recover it
-        # from a participant count (K5).
-        grad_cp = max(1, int(self.cp))
-        grad_axis = "dp" if grad_cp == 1 else "dp*cp"
-        grad_participants = int(self.dp) * grad_cp
-
         metadata = {
             'transformer_dense': {
                 'size': reduction_sizes_dense,
                 'type': grad_collective,
-                'participants': grad_participants,
-                'interconnect_type': grad_axis,
+                'participants': self.dp,
+                'interconnect_type': 'dp',
                 'local_comp_time': local_comp_dense,
-                **_dp_comm_flag(False),
             },
             'transformer_moe': {
                 'size': reduction_sizes_moe,
                 'type': grad_collective,
-                'participants': grad_participants,
-                'interconnect_type': grad_axis,
+                'participants': self.dp,
+                'interconnect_type': 'dp',
                 'local_comp_time': local_comp_moe,
-                **_dp_comm_flag(False),
             },
             'embedding': {
                 'size': embedding_size,
                 'type': grad_collective,
-                'participants': grad_participants,
-                'interconnect_type': grad_axis,
-                'local_comp_time': 0,
-                **_dp_comm_flag(False),
+                'participants': self.dp,
+                'interconnect_type': 'dp',
+                'local_comp_time': 0
             },
             'softmax': {
                 'size': softmax_size,
                 'type': grad_collective,
-                'participants': grad_participants,
-                'interconnect_type': grad_axis,
-                'local_comp_time': 0,
-                **_dp_comm_flag(False),
+                'participants': self.dp,
+                'interconnect_type': 'dp',
+                'local_comp_time': 0
             },
             'cross_layer': {
                 'size': cross_layer_bytes,
@@ -4671,7 +3014,6 @@ class TimeCalculationLLM(TimeCalculation):
                 'participants': self.dp,
                 'interconnect_type': 'dp',
                 'local_comp_time': 0,
-                **_dp_comm_flag(False),
             }
         if zero2_transformer_gather_bytes:
             metadata['zero2_transformer_gather'] = {
@@ -4680,7 +3022,6 @@ class TimeCalculationLLM(TimeCalculation):
                 'participants': self.dp,
                 'interconnect_type': 'dp',
                 'local_comp_time': 0,
-                **_dp_comm_flag(False),
             }
         if zero2_softmax_gather_bytes:
             metadata['zero2_softmax_gather'] = {
@@ -4689,7 +3030,6 @@ class TimeCalculationLLM(TimeCalculation):
                 'participants': self.dp,
                 'interconnect_type': 'dp',
                 'local_comp_time': 0,
-                **_dp_comm_flag(False),
             }
         if zero3_embedding_gather_bytes:
             metadata['zero3_embedding_gather'] = {
@@ -4698,7 +3038,6 @@ class TimeCalculationLLM(TimeCalculation):
                 'participants': self.dp,
                 'interconnect_type': 'dp',
                 'local_comp_time': 0,
-                **_dp_comm_flag(True),
             }
         if zero3_transformer_gather_bytes:
             metadata['zero3_transformer_gather'] = {
@@ -4708,7 +3047,6 @@ class TimeCalculationLLM(TimeCalculation):
                 'interconnect_type': 'dp',
                 'local_comp_time': 0,
                 'tp_shard': True,
-                **_dp_comm_flag(True),
             }
         if zero3_softmax_gather_bytes:
             metadata['zero3_softmax_gather'] = {
@@ -4717,7 +3055,6 @@ class TimeCalculationLLM(TimeCalculation):
                 'participants': self.dp,
                 'interconnect_type': 'dp',
                 'local_comp_time': 0,
-                **_dp_comm_flag(True),
             }
         return metadata
 
@@ -4738,6 +3075,9 @@ class TimeCalculationLLM(TimeCalculation):
         transformer_timings: Dict[str, OperationTiming],
         moe_node_breakdown: Optional[Dict[str, float]] = None,
         moe_transformer_timings: Optional[Dict[str, OperationTiming]] = None,
+        layer_block_kinds: Optional[Sequence[str]] = None,
+        local_node_breakdown: Optional[Dict[str, float]] = None,
+        local_transformer_timings: Optional[Dict[str, OperationTiming]] = None,
         batch_size: int,
         seq_len: int,
         hidden_dim: int,
@@ -4752,20 +3092,20 @@ class TimeCalculationLLM(TimeCalculation):
         zero3_embedding_gather_bytes: float = 0.0,
         zero3_transformer_gather_bytes: float = 0.0,
         zero3_softmax_gather_bytes: float = 0.0,
-        block_timings_by_kind: Optional[Dict[str, Any]] = None,
-        layer_block_kinds: Tuple[str, ...] = (),
-    ) -> Tuple[WorkloadSpec, Optional[WorkloadSpec]]:
-        """Assemble the typed :class:`~program.workload.WorkloadSpec` pair the
-        dispatcher consumes: the final grad-accum cycle and (when grad
-        accumulation is active) its non-final twin, which carries the no-DP
-        transformer templates.
-
-        P5 note: this is THE producer seam. It hands over one typed object per
-        cycle — degrees, shape, run policy, comm table, block templates, overlap
-        spec, interconnect params and the mutable duration table — instead of a
-        ``ScheduleInputs`` carrier plus a ``TransformerBlockSpec`` plus a loose
-        interconnect dict that every one of the five call sites re-derived
-        ``include_backward`` / ``include_optimizer`` / the effective dp from."""
+    ) -> Tuple[
+        Graph,
+        Any,
+        Optional[Graph],
+        Optional[Any],
+        Optional[Graph],
+        Optional[Any],
+        Optional[Any],
+        Optional[Graph],
+        Optional[Any],
+        Optional[Any],
+        Dict[str, Tuple[float, float]],
+    ]:
+        """Build pipeline/transformer graphs shared across training and inference."""
         need_no_dp_variant = getattr(self, "gradient_accumulation_steps", 1) > 1
 
         if not include_pipeline_backward and not include_transformer_backward:
@@ -4792,57 +3132,42 @@ class TimeCalculationLLM(TimeCalculation):
                 )
 
         # these are used for dp all-reduce/reduce-scatter.
-        #
-        # BUG_LEDGER 15 (FIXED) — the endpoint gradient PAYLOAD is the endpoint
-        # parameter census, same as the apply-grad PRICE (item 12) and the
-        # memory census (``_param_stats_per_rank``). It used to be written
-        # inline here as ``grad_comm * vocab * hidden`` with:
-        #   * no ``/tp``, contradicting a census that divides;
-        #   * no ``tied_embeddings`` awareness, so a tied projection whose
-        #     apply-grad price is correctly 0.0 s still all-reduced a full
-        #     ``hidden x vocab`` payload — every golden runs tied;
-        #   * an ``+ seq_len * hidden * batch`` term that is ACTIVATION-shaped,
-        #     not parameter-shaped (a learned position table is
-        #     ``seq_len * hidden`` with no batch factor, and it is not a
-        #     gradient the dp group reduces per microbatch).
-        # This was the LAST disagreement with the census; items 12/13/18
-        # removed the others.
-        embedding_params, output_params = self._embedding_softmax_params_per_rank(
-            hidden_dim, vocab_size
-        )
-        embedding_size = math.ceil(self.precision.grad_communication * embedding_params)
-        softmax_size = math.ceil(self.precision.grad_communication * output_params)
+        embedding_size = math.ceil(self.precision.grad_communication * vocab_size * hidden_dim) + math.ceil(self.precision.grad_communication * seq_len * hidden_dim * batch_size)
+        softmax_size = math.ceil(self.precision.grad_communication * hidden_dim * vocab_size)
         cross_layer_bytes = self.get_inter_layer_comm_latency_llm(batch_size, hidden_dim, seq_len)[1]
 
         ep_dense_sync_bytes_dense = 0
         ep_dense_sync_bytes_moe = 0
         if include_transformer_backward and self.use_moe and self.ep > 1:
-            # BUG_LEDGER 18 — the fourth census reader. It wants SUBSETS: a dense
-            # layer syncs everything it owns across the EP group, while an MoE
-            # layer syncs only its REPLICATED parameters (attention + router +
-            # shared experts); the routed experts are private to their EP rank
-            # and are reduced by the dp collective instead.
-            grad_comm = self.precision.grad_communication
-            dense = self.layer_params_per_rank(hidden_dim, intermediate_size, moe=False)
-            moe_params = self.layer_params_per_rank(hidden_dim, self.moe_intermediate_size, moe=True)
-            qkv_size = math.ceil(grad_comm * dense["qkv"])
-            output_size = math.ceil(grad_comm * dense["output"])
-            ep_dense_sync_bytes_dense = int(
-                qkv_size
-                + output_size
-                + math.ceil(grad_comm * dense["ffn1"])
-                + math.ceil(grad_comm * dense["ffn2"])
-            )
-            router_size = math.ceil(grad_comm * moe_params["router"])
+            if llm_util.is_glm_style(self.model_type):
+                _head_dim, q_size, kv_size = llm_util.attention_dim_sizes(
+                    hidden_dim,
+                    self.num_heads,
+                    self.kv_heads,
+                    head_dim=getattr(self, "head_dim", None),
+                )
+                qkv_params = hidden_dim * (q_size + 2 * kv_size)
+                output_params = q_size * hidden_dim
+            else:
+                qkv_params = hidden_dim * 3 * hidden_dim
+                output_params = hidden_dim * hidden_dim
+            qkv_size = math.ceil(self.precision.grad_communication * qkv_params)
+            output_size = math.ceil(self.precision.grad_communication * output_params)
+            ffn1_dim = self._ffn1_output_dim(intermediate_size)
+            ffn1_size = math.ceil(self.precision.grad_communication * ffn1_dim * hidden_dim)
+            ffn2_size = math.ceil(self.precision.grad_communication * intermediate_size * hidden_dim)
+            ep_dense_sync_bytes_dense = int(qkv_size + output_size + ffn1_size + ffn2_size)
+            router_size = math.ceil(self.precision.grad_communication * hidden_dim * self.moe_num_experts)
             shared_size = 0
             if self.n_shared_experts > 0:
-                # ``experts`` is (routed + shared) per rank; the shared slice is
-                # the per-expert price times the shared count. Derived from the
-                # census rather than re-spelled, so tp_ep cannot drift here.
-                moe_group = max(1, int(self._moe_routing_group()))
-                experts_per_rank = (self.moe_num_experts / moe_group) + self.n_shared_experts
-                shared_fraction = float(self.n_shared_experts) / float(experts_per_rank)
-                shared_size = math.ceil(grad_comm * moe_params["experts"] * shared_fraction)
+                ffn_proj_factor = 3 if llm_util.is_llama_style(self.model_type) else 2
+                expert_param_size = ffn_proj_factor * self.moe_intermediate_size * hidden_dim
+                use_tp_sharded = bool(getattr(self, "tp_ep", True))
+                if use_tp_sharded:
+                    shared_params_per_rank = (expert_param_size / max(1, self.tp)) * self.n_shared_experts
+                else:
+                    shared_params_per_rank = expert_param_size * self.n_shared_experts
+                shared_size = math.ceil(self.precision.grad_communication * shared_params_per_rank)
             ep_dense_sync_bytes_moe = int(qkv_size + output_size + router_size + shared_size)
 
         comm_metadata = self._build_comm_metadata(
@@ -4901,25 +3226,26 @@ class TimeCalculationLLM(TimeCalculation):
         group_members = {
             "MLP": ("ffn1", "gelu", "ffn2"),
         }
-        def _build_transformer_template(
+        def _build_transformer_graph(
             transformer_timings_local: Dict[str, OperationTiming],
             *,
             use_moe_layer: bool,
             ep_dense_sync_bytes: int,
-        ) -> BlockTemplate:
+        ) -> Tuple[Optional[Graph], Optional[Any], Optional[Any]]:
             participants_lookup = dict(participants_lookup_base)
             if use_moe_layer:
                 participants_lookup["ep"] = int(self._moe_routing_group())
             transformer_operation_entries: List[Dict[str, Any]] = []
             transformer_comm_metadata: Dict[str, Dict[str, Any]] = {}
             rules_by_mode = _resolve_comm_rules(parallelism_mode, use_moe_layer)
-            is_ssm = "ssm_scan" in transformer_timings_local
 
             def _register_specs(specs: Sequence[CommSpec]) -> List[str]:
                 names: List[str] = []
                 for spec in specs:
                     existing = transformer_comm_metadata.get(spec.name)
-                    extra = dict(spec.extra or {})
+                    placement = None
+                    if spec.extra:
+                        placement = spec.extra.get("placement")
                     if existing:
                         if (
                             existing["size"] != spec.size_bytes
@@ -4931,13 +3257,6 @@ class TimeCalculationLLM(TimeCalculation):
                                 f"Conflicting CommSpec registration for '{spec.name}' "
                                 f"(existing={existing}, new={spec})"
                             )
-                        for key, value in extra.items():
-                            if key in existing and existing[key] != value:
-                                raise ValueError(
-                                    f"Conflicting CommSpec metadata for '{spec.name}' on key '{key}' "
-                                    f"(existing={existing[key]!r}, new={value!r})"
-                                )
-                            existing.setdefault(key, value)
                     else:
                         transformer_comm_metadata[spec.name] = {
                             "size": spec.size_bytes,
@@ -4945,7 +3264,8 @@ class TimeCalculationLLM(TimeCalculation):
                             "participants": spec.participants,
                             "interconnect_type": spec.interconnect,
                         }
-                        transformer_comm_metadata[spec.name].update(extra)
+                        if placement:
+                            transformer_comm_metadata[spec.name]["placement"] = placement
                     names.append(spec.name)
                 return names
 
@@ -4982,25 +3302,7 @@ class TimeCalculationLLM(TimeCalculation):
             ) -> Dict[str, Any]:
                 if timing is None:
                     return {"duration": 0.0, "reduction": 0.0, "comm_keys": []}
-                if is_ssm and op_name == "ssm_scan":
-                    from ssm_gpu import local_dims
-                    width = local_dims(self).tp_shard_factor
-                    specs = [] if not timing.comm_bytes or width <= 1 else [CommSpec(
-                        name="ssm_rms_stats", kind=ALL_REDUCE,
-                        size_bytes=int(timing.comm_bytes), participants=width,
-                        interconnect="tp", extra={"tp_subgroup_size": width})]
-                elif is_ssm and op_name == "ssm_proj_conv":
-                    specs = []
-                elif is_ssm and op_name in ("ssm_gate_out_proj", "ffn2") and not (use_moe_layer and op_name == "ffn2"):
-                    kind = REDUCE_SCATTER if self.tp_sp else ALL_REDUCE
-                    specs = [] if not timing.comm_bytes or self.tp <= 1 else [CommSpec(
-                        name=f"{op_name}_tp", kind=kind,
-                        size_bytes=int(timing.comm_bytes), participants=self.tp,
-                        interconnect="tp")]
-                elif op_name in {"moe_dispatch", "moe_combine"}:
-                    specs = list(self._make_moe_comm_specs(op_name, direction, timing.comm_bytes))
-                else:
-                    specs = list(_make_comm_specs(op_name, direction, timing.comm_bytes, rules_by_mode))
+                specs = list(_make_comm_specs(op_name, direction, timing.comm_bytes, rules_by_mode))
                 if (
                     include_transformer_backward
                     and direction == "backward"
@@ -5154,13 +3456,7 @@ class TimeCalculationLLM(TimeCalculation):
             ):
                 raise ValueError(f"Unsupported parallelism mode: {parallelism_mode}")
             op_names: Sequence[str] = ("layernorm1", "qkv_proj", "attention", "output_proj", "layernorm2", "MLP")
-            if is_ssm:
-                op_names = ("layernorm1", "ssm_proj_conv", "ssm_scan", "ssm_gate_out_proj", "layernorm2", "ffn1", "gelu", "ffn2")
             op_names = list(op_names)
-            if is_ssm and use_moe_layer:
-                at = op_names.index("ffn1")
-                op_names[at:at] = ["router", "moe_dispatch"]
-                op_names.append("moe_combine")
             if "optimizer" in transformer_timings_local:
                 op_names.append("optimizer")
             if use_moe_layer and "MLP" in op_names:
@@ -5195,62 +3491,115 @@ class TimeCalculationLLM(TimeCalculation):
                     entry["backward"] = {"duration": 0.0, "reduction": 0.0, "comm_keys": []}
 
                 transformer_operation_entries.append(entry)
+            transformer_graph: Optional[Graph] = None
+            transformer_forward_root: Optional[Any] = None
+            transformer_backward_root: Optional[Any] = None
 
-            # BLOCK template: the per-GEMM entries + CommSpec metadata ARE the
-            # complete block description. The legacy transformer Graph/root
-            # construction (construct_transformer_graph + the overlap rewrite)
-            # is gone; the dispatcher now asks program.build.build() for a
-            # per-direction Program at Granularity.BLOCK.
-            return BlockTemplate.from_gemm_entries(
-                transformer_operation_entries,
-                transformer_comm_metadata,
+            transformer_comp_times = {
+                "transformer": {
+                    "gemms": transformer_operation_entries,
+                }
+            }
+
+            transformer_graph = llm_simulation.Graph(
+                mode="transformer",
+                dp=self.dp,
+                pp=self.pp,
+                tp=self.tp,
+                cp=self.cp,
+                ep=graph_ep,
+                comp_times=transformer_comp_times,
+                comm_metadata=transformer_comm_metadata,
+                misc_metadata={"dp_zero_stage": self.zero_stage},
             )
+            transformer_forward_root = transformer_graph.construct_transformer_graph(direction="forward")
+            if include_transformer_backward:
+                bwd_direction = "backward"
+                transformer_backward_root = transformer_graph.construct_transformer_graph(direction=bwd_direction)
 
-        transformer_template = _build_transformer_template(
+            transformer_forward_root = apply_overlap_transforms(
+                transformer_forward_root,
+                parallelism_mode,
+                self.tp_overlap,
+                self.tp_sp_overlap,
+                self.cp_overlap,
+            )
+            if include_transformer_backward:
+                transformer_backward_root = apply_overlap_transforms(
+                    transformer_backward_root,
+                    parallelism_mode,
+                    self.tp_overlap,
+                    self.tp_sp_overlap,
+                    self.cp_overlap,
+                )
+            return transformer_graph, transformer_forward_root, transformer_backward_root
+
+        transformer_graph, transformer_forward_root, transformer_backward_root = _build_transformer_graph(
             transformer_timings,
             use_moe_layer=False,
             ep_dense_sync_bytes=ep_dense_sync_bytes_dense,
         )
-        moe_transformer_template: Optional[BlockTemplate] = None
+        moe_transformer_graph: Optional[Graph] = None
+        moe_transformer_forward_root: Optional[Any] = None
+        moe_transformer_backward_root: Optional[Any] = None
         moe_layer_mask = list(getattr(self, "moe_layer_mask", []) or [])
         has_moe_layers = bool(self.use_moe and any(moe_layer_mask))
         if has_moe_layers:
             if not moe_transformer_timings or not moe_node_breakdown:
                 raise ValueError("MoE layer schedule requires moe_transformer_timings and moe_node_breakdown.")
-            moe_transformer_template = _build_transformer_template(
+            (
+                moe_transformer_graph,
+                moe_transformer_forward_root,
+                moe_transformer_backward_root,
+            ) = _build_transformer_graph(
                 moe_transformer_timings,
                 use_moe_layer=True,
                 ep_dense_sync_bytes=ep_dense_sync_bytes_moe,
             )
 
-        transformer_blocks = BlockTemplates(
-            dense=transformer_template,
-            moe=moe_transformer_template,
-            by_kind={kind: _build_transformer_template(pair[0],
-                        use_moe_layer=kind.endswith("_moe"), ep_dense_sync_bytes=0)
-                     for kind, pair in (block_timings_by_kind or {}).items()},
+        local_graph: Optional[Graph] = None
+        local_forward_root: Optional[Any] = None
+        local_backward_root: Optional[Any] = None
+        has_local_layers = bool(
+            local_transformer_timings and local_node_breakdown and layer_block_kinds and "local" in layer_block_kinds
         )
+        if has_local_layers:
+            if include_pipeline_backward or include_transformer_backward:
+                raise NotImplementedError("Sliding-window (local) layers are inference-only; no backward pricing.")
+            local_graph, local_forward_root, local_backward_root = _build_transformer_graph(
+                local_transformer_timings,
+                use_moe_layer=False,
+                ep_dense_sync_bytes=ep_dense_sync_bytes_dense,
+            )
 
-        transformer_blocks_no_dp: Optional[BlockTemplates] = None
+        transformer_graph_no_dp = None
+        transformer_forward_root_no_dp = None
+        transformer_backward_root_no_dp = None
+        moe_transformer_graph_no_dp = None
+        moe_transformer_forward_root_no_dp = None
+        moe_transformer_backward_root_no_dp = None
         if need_no_dp_variant and include_transformer_backward and self.use_moe and self.ep > 1:
-            dense_template_no_dp = _build_transformer_template(
+            (
+                transformer_graph_no_dp,
+                transformer_forward_root_no_dp,
+                transformer_backward_root_no_dp,
+            ) = _build_transformer_graph(
                 transformer_timings,
                 use_moe_layer=False,
                 ep_dense_sync_bytes=0,
             )
-            moe_template_no_dp: Optional[BlockTemplate] = None
             if has_moe_layers:
                 if not moe_transformer_timings or not moe_node_breakdown:
                     raise ValueError("MoE layer schedule requires moe_transformer_timings and moe_node_breakdown.")
-                moe_template_no_dp = _build_transformer_template(
+                (
+                    moe_transformer_graph_no_dp,
+                    moe_transformer_forward_root_no_dp,
+                    moe_transformer_backward_root_no_dp,
+                ) = _build_transformer_graph(
                     moe_transformer_timings,
                     use_moe_layer=True,
                     ep_dense_sync_bytes=0,
                 )
-            transformer_blocks_no_dp = BlockTemplates(
-                dense=dense_template_no_dp,
-                moe=moe_template_no_dp,
-            )
 
         dense_transformer_f = node_breakdown.get('transformer_time_f', 0.0)
         dense_transformer_b = node_breakdown.get('transformer_time_b', 0.0) if include_pipeline_backward else 0.0
@@ -5264,36 +3613,6 @@ class TimeCalculationLLM(TimeCalculation):
                 else 0.0
             )
 
-        # BUG_LEDGER 10b — the two PER-LAYER apply-grad prices. `optimizer` is
-        # unchanged (one dense layer's QKV + output + FFN1 + FFN2); `optimizer_moe`
-        # is the MoE variant of the same quantity (expert + router params in place
-        # of FFN1/FFN2), needed because a stage's layers may be a MIX of dense and
-        # MoE (`moe_layer_mask` / `first_k_dense_replace`) and each must be priced
-        # with its own kind.
-        optimizer_per_layer_dense = 0.0 if not include_pipeline_backward else self.get_data_parallel_reduction_llm(
-            hidden_dim, intermediate_size
-        )
-        optimizer_per_layer_moe = optimizer_per_layer_dense
-        if has_moe_layers and include_pipeline_backward:
-            optimizer_per_layer_moe = self.get_data_parallel_reduction_llm(
-                hidden_dim,
-                self.moe_intermediate_size,
-                moe=True,
-            )
-        # BUG_LEDGER 12 — the NON-layer parameters. Charged only on the stage
-        # that owns them (`optimizer_duration`), which is why they are separate
-        # keys rather than folded into the per-layer price.
-        optimizer_embedding = (
-            self.get_embedding_apply_grad_llm(hidden_dim, vocab_size)
-            if include_pipeline_backward
-            else 0.0
-        )
-        optimizer_softmax = (
-            self.get_softmax_apply_grad_llm(hidden_dim, vocab_size)
-            if include_pipeline_backward
-            else 0.0
-        )
-
         comp_times = {
             "embedding_f": node_breakdown.get('embedding_f', 0.0),
             "embedding_b": node_breakdown.get('embedding_b', 0.0) if include_pipeline_backward else 0.0,
@@ -5305,23 +3624,17 @@ class TimeCalculationLLM(TimeCalculation):
             "transformer_b_dense": dense_transformer_b,
             "transformer_f_moe": moe_transformer_f,
             "transformer_b_moe": moe_transformer_b,
-            # PER-LAYER apply-grad price. The optimizer is emitted as one fused
-            # node per pipeline stage, and `program.work.optimizer_duration`
-            # multiplies these by the layers THAT stage owns, pricing each layer
-            # with its own kind (BUG_LEDGER 10b). Both keys are per-layer; do not
-            # pre-scale them here — the layer split is remainder-first and uneven,
-            # so no single global scalar is correct.
-            "optimizer": optimizer_per_layer_dense,
-            "optimizer_moe": optimizer_per_layer_moe,
-            # NOT per-layer: `optimizer_duration` adds these once, on the stage
-            # that owns the embedding (0) and the vocab projection (pp-1).
-            "optimizer_embedding": optimizer_embedding,
-            "optimizer_softmax": optimizer_softmax,
+            "transformer_f_local": (
+                local_node_breakdown.get('transformer_time_f', dense_transformer_f)
+                if has_local_layers
+                else dense_transformer_f
+            ),
+            "transformer_b_local": dense_transformer_b,
+            "optimizer": self.get_data_parallel_reduction_llm(hidden_dim, intermediate_size),
+            "cross_layer_f": 0.0,
+            "cross_layer_b": 0.0,
         }
         comp_times_no_dp = None
-        for kind, pair in (block_timings_by_kind or {}).items():
-            comp_times[f"block_{kind}_f"] = pair[1]["transformer_time_f"]
-            comp_times[f"block_{kind}_b"] = 0.0
         if need_no_dp_variant:
             comp_times_no_dp = dict(comp_times)
             if include_pipeline_backward and self.use_moe and self.ep > 1:
@@ -5347,73 +3660,82 @@ class TimeCalculationLLM(TimeCalculation):
                     seq_len=seq_len,
                     hidden_dim=hidden_dim,
                 )
+        flattened_mode = self.execution_mode == ExecutionMode.FULL_ASTRASIM_FLATTENED
+        pipeline_style_recompute_flag = bool(getattr(self, "full_recomputation", False))
         misc_metadata = {
             "num_batch": self.mb,
             "num_layer": self.num_layers,
             "dp_zero_stage": self.zero_stage,
             "full_recomputation": self.full_recomputation,
+            "flattened_mode": flattened_mode,
+            "pipeline_style_recompute": pipeline_style_recompute_flag,
             "dp_microbatch_mode": getattr(self, "dp_microbatch", "every_mb"),
             "moe_layer_mask": moe_layer_mask,
-            "model_type": self.model_type,
+            "layer_block_kinds": list(layer_block_kinds) if has_local_layers else [],
         }
-        misc_metadata_final = dict(misc_metadata)
-        misc_metadata_final["grad_accum_cycle"] = "final"
-        misc_metadata_nonfinal = dict(misc_metadata)
-        misc_metadata_nonfinal["grad_accum_cycle"] = "nonfinal"
 
-        interconnect_params = self._build_interconnect_params()
-        overlap_spec = OverlapSpec.from_legacy(
-            self.get_parallelism_mode(),
-            tp_overlap=getattr(self, "tp_overlap", 0.0),
-            tp_sp_overlap=getattr(self, "tp_sp_overlap", 0.0),
-            cp_overlap=getattr(self, "cp_overlap", 0.0),
+        pipeline_graph_obj = llm_simulation.Graph(
+            mode="pipeline",
+            dp=self.dp,
+            pp=self.pp,
+            tp=self.tp,
+            cp=self.cp,
+            ep=graph_ep,
+            comp_times=comp_times,
+            comm_metadata=comm_metadata,
+            misc_metadata=misc_metadata,
         )
-
-        def _workload(
-            *,
-            comp: Dict[str, Any],
-            misc: Dict[str, Any],
-            blocks: BlockTemplates,
-            grad_accum_cycle: str,
-        ) -> WorkloadSpec:
-            """One typed WorkloadSpec (INTERFACES §1.7 producer map, in L0)."""
-            return WorkloadSpec.from_timing(
+        
+        graph_root = pipeline_graph_obj.construct_fwd_bwd_graph(
+            include_backward=include_pipeline_backward,
+            include_optimizer=True
+        )
+        pipeline_graph_obj_no_dp = None
+        graph_root_no_dp = None
+        if need_no_dp_variant:
+            pipeline_graph_obj_no_dp = llm_simulation.Graph( # if gradient accumulation is used, we need a no-dp variant of the graph for the non-last step, since dp all-reduce is only done on the last step
+                mode="pipeline",
+                dp=1,
+                pp=self.pp,
                 tp=self.tp,
                 cp=self.cp,
                 ep=graph_ep,
-                pp=self.pp,
-                dp=self.dp,
-                run_type=getattr(self, "run_type", "training"),
-                grad_accum_cycle=grad_accum_cycle,
-                pipeline_interleave=int(getattr(self, "pipeline_interleave", 1) or 1),
-                comp_times=comp,
+                comp_times=comp_times_no_dp or comp_times,
                 comm_metadata=comm_metadata,
-                misc_metadata=misc,
-                blocks=blocks,
-                overlap=overlap_spec,
-                interconnect=interconnect_params,
-                block_kinds=layer_block_kinds,
+                misc_metadata=misc_metadata,
+            )
+            
+            graph_root_no_dp = pipeline_graph_obj_no_dp.construct_fwd_bwd_graph(
+                include_backward=include_pipeline_backward,
+                include_optimizer=False
             )
 
-        workload = _workload(
-            comp=comp_times,
-            misc=misc_metadata_final,
-            blocks=transformer_blocks,
-            grad_accum_cycle="final",
+        
+        interconnect_params = self._build_interconnect_params()
+
+        self.transformer_graph_no_dp = transformer_graph_no_dp
+        self.transformer_forward_root_no_dp = transformer_forward_root_no_dp
+        self.transformer_backward_root_no_dp = transformer_backward_root_no_dp
+        self.transformer_graph_local = local_graph
+        self.transformer_forward_root_local = local_forward_root
+        self.transformer_backward_root_local = local_backward_root
+        self.transformer_graph_moe_no_dp = moe_transformer_graph_no_dp
+        self.transformer_forward_root_moe_no_dp = moe_transformer_forward_root_no_dp
+        self.transformer_backward_root_moe_no_dp = moe_transformer_backward_root_no_dp
+
+        return (
+            pipeline_graph_obj,
+            graph_root,
+            pipeline_graph_obj_no_dp,
+            graph_root_no_dp,
+            transformer_graph,
+            transformer_forward_root,
+            transformer_backward_root,
+            moe_transformer_graph,
+            moe_transformer_forward_root,
+            moe_transformer_backward_root,
+            interconnect_params,
         )
-        workload_no_dp = None
-        if need_no_dp_variant:
-            # For grad accumulation we run non-final cycles with the optimizer
-            # disabled while skipping skippable DP comms (the "nonfinal"
-            # grad_accum_cycle marker drives both, on RunPolicy now).
-            workload_no_dp = _workload(
-                comp=comp_times_no_dp or comp_times,
-                misc=misc_metadata_nonfinal,
-                blocks=transformer_blocks_no_dp or transformer_blocks,
-                grad_accum_cycle="nonfinal",
-            )
-
-        return workload, workload_no_dp
 
     def _build_training_graphs_and_memory_data(self):
         batch_size = self._effective_transformer_batch()
@@ -5559,7 +3881,19 @@ class TimeCalculationLLM(TimeCalculation):
                     max(extra_static.values())
                 )
 
-        workload, workload_no_dp = self._prepare_execution_graphs(
+        (
+            pipeline_graph_obj,
+            graph_root,
+            pipeline_graph_obj_no_dp,
+            graph_root_no_dp,
+            transformer_graph,
+            transformer_forward_root,
+            transformer_backward_root,
+            moe_transformer_graph,
+            moe_transformer_forward_root,
+            moe_transformer_backward_root,
+            interconnect_params,
+        ) = self._prepare_execution_graphs(
             node_breakdown=node_breakdown,
             transformer_timings=transformer_timings,
             moe_node_breakdown=moe_node_breakdown,
@@ -5580,7 +3914,12 @@ class TimeCalculationLLM(TimeCalculation):
             zero3_softmax_gather_bytes=zero3_softmax_gather_bytes,
         )
 
-        self.transformer_blocks = workload.blocks
+        self.transformer_graph = transformer_graph
+        self.transformer_forward_root = transformer_forward_root
+        self.transformer_backward_root = transformer_backward_root
+        self.transformer_graph_moe = moe_transformer_graph
+        self.transformer_forward_root_moe = moe_transformer_forward_root
+        self.transformer_backward_root_moe = moe_transformer_backward_root
         self.transformer_analytical_time_forward = node_breakdown['transformer_time_f']
         # Report backward including recompute overhead when enabled.
         self.transformer_analytical_time_backward_combined = node_breakdown['transformer_time_b_combined']
@@ -5596,13 +3935,11 @@ class TimeCalculationLLM(TimeCalculation):
             )
             self.transformer_analytical_time_backward = self.transformer_analytical_time_backward_combined
 
-        #: the typed workload the dispatcher consumes (final grad-accum cycle)
-        #: and its non-final twin. There is no ``ScheduleInputs`` carrier any
-        #: more, and no per-caller re-derivation of include_backward /
-        #: include_optimizer / effective dp.
-        self.workload = workload
-        self.workload_no_dp = workload_no_dp
-        self.pipeline_interconnect = dict(workload.interconnect)
+        self.pipeline_graph = pipeline_graph_obj
+        self.pipeline_root = graph_root
+        self.pipeline_interconnect = interconnect_params
+        self.pipeline_graph_no_dp = pipeline_graph_obj_no_dp
+        self.pipeline_root_no_dp = graph_root_no_dp
 
         return mem_estimator, memory_data
 
@@ -5613,41 +3950,63 @@ class TimeCalculationLLM(TimeCalculation):
         mode = self.execution_mode
         time_fw_bw_no_dp: Optional[float] = None
         if self.gradient_accumulation_steps > 1:
-            if not self.workload_no_dp:
-                raise RuntimeError("Gradient accumulation steps > 1 requires a non-final accumulation workload")
-            dispatcher_no_dp = LLMExecutionDispatcher(self, self.workload_no_dp)
+            if not (self.pipeline_graph_no_dp and self.pipeline_root_no_dp):
+                raise RuntimeError("Gradient accumulation steps > 1 requires a no-DP pipeline graph")
+            transformer_graph_no_dp = self.transformer_graph_no_dp or self.transformer_graph
+            transformer_forward_root_no_dp = self.transformer_forward_root_no_dp or self.transformer_forward_root
+            transformer_backward_root_no_dp = self.transformer_backward_root_no_dp or self.transformer_backward_root
+            moe_transformer_graph_no_dp = self.transformer_graph_moe_no_dp or self.transformer_graph_moe
+            moe_transformer_forward_root_no_dp = (
+                self.transformer_forward_root_moe_no_dp or self.transformer_forward_root_moe
+            )
+            moe_transformer_backward_root_no_dp = (
+                self.transformer_backward_root_moe_no_dp or self.transformer_backward_root_moe
+            )
+            dispatcher_no_dp = LLMExecutionDispatcher(
+                time_calc=self,
+                pipeline_graph=self.pipeline_graph_no_dp,
+                pipeline_root=self.pipeline_root_no_dp,
+                interconnect_params=self.pipeline_interconnect,
+                transformer_graph=transformer_graph_no_dp,
+                transformer_forward_root=transformer_forward_root_no_dp,
+                transformer_backward_root=transformer_backward_root_no_dp,
+                moe_transformer_graph=moe_transformer_graph_no_dp,
+                moe_transformer_forward_root=moe_transformer_forward_root_no_dp,
+                moe_transformer_backward_root=moe_transformer_backward_root_no_dp,
+                no_data_parallel=True,
+            )
             try:
                 result_no_dp = dispatcher_no_dp.run(mode)
             except NotImplementedError as exc:
                 raise NotImplementedError(f"{exc}. Selected execution mode '{mode.value}'.") from exc
             time_fw_bw_no_dp = result_no_dp.total_time
 
-        dispatcher = LLMExecutionDispatcher(self, self.workload)
+        dispatcher = LLMExecutionDispatcher(
+            time_calc=self,
+            pipeline_graph=self.pipeline_graph,
+            pipeline_root=self.pipeline_root,
+            interconnect_params=self.pipeline_interconnect,
+            transformer_graph=self.transformer_graph,
+            transformer_forward_root=self.transformer_forward_root,
+            transformer_backward_root=self.transformer_backward_root,
+            moe_transformer_graph=self.transformer_graph_moe,
+            moe_transformer_forward_root=self.transformer_forward_root_moe,
+            moe_transformer_backward_root=self.transformer_backward_root_moe,
+            no_data_parallel=False,
+        )
         try:
             result = dispatcher.run(mode)
         except NotImplementedError as exc:
             raise NotImplementedError(f"{exc}. Selected execution mode '{mode.value}'.") from exc
         time_fw_bw = result.total_time
 
-        # The memory pass is a SECOND OUTPUT of this call, not a step of the
-        # timing one: `tot_time` never reads it, but `simulate_peak` sets
-        # `memory_peak_gb` / capacity / headroom on `self` and writes the
-        # memory-summary artifacts, and memory peaks are T1-gated. It is also
-        # the dominant cost at scale in the PIPELINE-emitting modes, because
-        # nothing else has built a FLAT program there and one must be built for
-        # the replay (GPT 1T: ~5 min against ~23 s for the coarse build).
-        #
-        # So it is separable, and separating it is the point: `estimate_memory`
-        # defaults to today's behavior and a caller that only wants a time can
-        # turn it off without touching this function.
-        if self.estimate_memory:
-            memory_program = dispatcher.build_flat_program_for_memory()
-            mem_estimator.simulate_peak(
-                memory_program,
-                memory_data,
-                mode="training",
-                filename="memory_graph_training",
-            )
+
+        pipeline_root = result.graph_root
+        self.pipeline_graph = dispatcher.pipeline_graph
+        self.pipeline_root = pipeline_root
+        self.pipeline_interconnect = dispatcher.interconnect_params
+        memory_root = dispatcher.build_flattened_root_for_memory()
+        _, training_peak_gb = mem_estimator.simulate_peak(memory_root, memory_data, mode="training", filename="memory_graph_training") 
 
 
 
@@ -5659,12 +4018,10 @@ class TimeCalculationLLM(TimeCalculation):
                 print(f"Actual transformer forward time: {self.transformer_astrasim_time_forward:.4f}s")
                 print(f"Actual transformer backward time: {self.transformer_astrasim_time_backward:.4f}s")
 
-        if self.gradient_accumulation_steps > 1:
+        if self.gradient_accumulation_steps > 1: 
             if time_fw_bw_no_dp is None:
-                raise RuntimeError("Missing non-final accumulation timing for gradient accumulation computation")
-            self.tot_time = (
-                time_fw_bw_no_dp * (self.gradient_accumulation_steps - 1) + time_fw_bw
-            )  # total time is (non-final accumulation cycles) + (final cycle)
+                raise RuntimeError("Missing no-DP timing for gradient accumulation computation")
+            self.tot_time = time_fw_bw_no_dp * (self.gradient_accumulation_steps - 1) + time_fw_bw #total time is (time for no-dp steps) + (time for last step with dp)
         else:
             self.tot_time = time_fw_bw
         return self.tot_time
@@ -5672,10 +4029,22 @@ class TimeCalculationLLM(TimeCalculation):
     def estimate_memory_only(self) -> Dict[str, Any]:
         mem_estimator, memory_data = self._build_training_graphs_and_memory_data()
 
-        dispatcher = LLMExecutionDispatcher(self, self.workload)
-        memory_program = dispatcher.build_flat_program_for_memory()
+        dispatcher = LLMExecutionDispatcher(
+            time_calc=self,
+            pipeline_graph=self.pipeline_graph,
+            pipeline_root=self.pipeline_root,
+            interconnect_params=self.pipeline_interconnect,
+            transformer_graph=self.transformer_graph,
+            transformer_forward_root=self.transformer_forward_root,
+            transformer_backward_root=self.transformer_backward_root,
+            moe_transformer_graph=self.transformer_graph_moe,
+            moe_transformer_forward_root=self.transformer_forward_root_moe,
+            moe_transformer_backward_root=self.transformer_backward_root_moe,
+            no_data_parallel=False,
+        )
+        memory_root = dispatcher.build_flattened_root_for_memory()
         _, training_peak_gb = mem_estimator.simulate_peak(
-            memory_program,
+            memory_root,
             memory_data,
             mode="training",
             filename="memory_graph_training",
@@ -5690,18 +4059,17 @@ class TimeCalculationLLM(TimeCalculation):
             "output_dir": self.output_dir,
         }
         
-    def _simulate_with_memory(
+    def _simulate_with_memory( 
         self,
-        memory_program: Any,
+        graph_root: Any,
         memory_data: Dict[str, Any],
         mode: str = "training", #training or inference
         filename: Optional[str] = None,
     ) -> Tuple[float, float]:
         """Run memory-aware simulation and report duration plus peak usage."""
-        from program.memory_sim import simulate_memory
 
-        time_with_memory, peak_mem = simulate_memory(
-            memory_program,
+        time_with_memory, peak_mem = self.pipeline_graph.simulate_memory(
+            graph_root,
             memory_data,
             mode,
             self.output_dir,

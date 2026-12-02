@@ -13,10 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+
 import math
 import os
 from collections import OrderedDict
-from typing import Dict, Optional, Tuple
 
 import config
 
@@ -45,9 +45,8 @@ def reshape_gemm_to_3d(arg):
 
 ATTENTION_GEMM_KEYS = {"attention_score", "attention_output"}
 
-_LLAMA_STYLE_MODEL_TYPES = {"llama", "deepseek_v3", "glm4_moe", "glm4", "glm"}
+_LLAMA_STYLE_MODEL_TYPES = {"llama", "glm4_moe", "glm4", "glm"}
 _GLM_MODEL_TYPES = {"glm4_moe", "glm4", "glm"}
-_VIT_MODEL_TYPES = {"vit", "vit_dinov3"}
 
 
 def is_llama_style(model_type) -> bool:
@@ -58,57 +57,7 @@ def is_glm_style(model_type) -> bool:
     return str(model_type or "").strip().lower() in _GLM_MODEL_TYPES
 
 
-def is_vit_style(model_type) -> bool:
-    return str(model_type or "").strip().lower() in _VIT_MODEL_TYPES
-
-
-def uses_gated_mlp(model_type, swiglu_mlp: bool = False) -> bool:
-    return (
-        is_llama_style(model_type)
-        or str(model_type or "").strip().lower() == "vit_dinov3"
-        or bool(swiglu_mlp)
-    )
-
-
-def vit_patch_dim(patch_size: Tuple[int, int], in_chans: int) -> int:
-    return int(patch_size[0]) * int(patch_size[1]) * int(in_chans)
-
-
-def vit_output_dim(*, hidden_dim: int, num_classes: int) -> int:
-    return int(num_classes) if int(num_classes) > 0 else int(hidden_dim)
-
-
-def vit_patch_embed_param_count(
-    *,
-    hidden_dim: int,
-    patch_size: Tuple[int, int],
-    in_chans: int = 3,
-) -> int:
-    patch_dim = vit_patch_dim(patch_size, in_chans)
-    params = int(patch_dim) * int(hidden_dim)
-    params += int(hidden_dim)
-    return int(params)
-
-
-def vit_head_param_count(
-    *,
-    hidden_dim: int,
-    num_classes: int,
-) -> int:
-    params = 2 * int(hidden_dim)
-    if int(num_classes) > 0:
-        params += int(hidden_dim) * int(num_classes) + int(num_classes)
-    return int(params)
-
-
 def resolve_head_dim(hidden_dim, num_heads, head_dim=None) -> int:
-    # A model whose layers are all recurrent mixers declares no attention block,
-    # so it has no heads and no head dimension. Zero is the honest answer for
-    # it; every attention term computed from this is then zero-sized, which is
-    # what a stack with no attention should contribute. A model that DOES have
-    # heads still gets the strict checks below.
-    if not num_heads and not head_dim:
-        return 0
     if head_dim is None:
         if hidden_dim % num_heads != 0:
             raise ValueError("hidden_dim must be divisible by num_heads when head_dim is not provided")
@@ -122,597 +71,10 @@ def resolve_head_dim(hidden_dim, num_heads, head_dim=None) -> int:
 def attention_dim_sizes(hidden_dim, num_heads, kv_heads, head_dim=None):
     if kv_heads is None:
         kv_heads = num_heads
-    # No attention block, no attention dimensions. A model whose layers are all
-    # recurrent mixers has zero heads, and every size below is then zero rather
-    # than an error about a division that has no meaning for it.
-    if not num_heads:
-        return 0, 0, 0
     head_dim = resolve_head_dim(hidden_dim, num_heads, head_dim=head_dim)
     q_size = num_heads * head_dim
     kv_size = kv_heads * head_dim
     return head_dim, q_size, kv_size
-
-
-def mla_dim_sizes(num_heads, qk_nope_head_dim, qk_rope_head_dim, v_head_dim):
-    qk_head_dim = int(qk_nope_head_dim) + int(qk_rope_head_dim)
-    q_size = int(num_heads) * qk_head_dim
-    v_size = int(num_heads) * int(v_head_dim)
-    kv_up_size = int(num_heads) * (int(qk_nope_head_dim) + int(v_head_dim))
-    return qk_head_dim, q_size, v_size, kv_up_size
-
-
-# ---------------------------------------------------------------------------
-# Raw parameter census (QIF P6.1)
-#
-# D2 counts TOTAL parameters and ADJ-2 makes that count RAW: every weight that
-# has to occupy cells, active or not. The census below is block-aware so a
-# hybrid layer plan (SSM / linear-attention / short-conv mixers) can be checked
-# against its published parameter total.
-# ---------------------------------------------------------------------------
-
-
-def attention_block_param_count(*, hidden_dim: int, attention) -> int:
-    """Weights of one attention block (MHA / GQA / MLA), biases excluded."""
-    hidden_dim = int(hidden_dim)
-    attn_type = str(getattr(attention, "attention_type", "mha")).lower()
-    num_heads = int(attention.num_heads)
-    if attn_type == "mla":
-        qk_head_dim, q_size, v_size, kv_up_size = mla_dim_sizes(
-            num_heads,
-            attention.qk_nope_head_dim,
-            attention.qk_rope_head_dim,
-            attention.v_head_dim,
-        )
-        q_lora_rank = int(attention.q_lora_rank)
-        kv_lora_rank = int(attention.kv_lora_rank)
-        return (
-            hidden_dim * q_lora_rank
-            + q_lora_rank * q_size
-            + hidden_dim * (kv_lora_rank + int(attention.qk_rope_head_dim))
-            + kv_lora_rank * kv_up_size
-            + v_size * hidden_dim
-        )
-    head_dim, q_size, kv_size = attention_dim_sizes(
-        hidden_dim, num_heads, getattr(attention, "kv_heads", None), head_dim=attention.head_dim
-    )
-    # Gated attention (Qwen3.5) emits a per-head output gate alongside q.
-    q_out = q_size * (2 if bool(getattr(attention, "output_gate", False)) else 1)
-    return hidden_dim * q_out + 2 * hidden_dim * kv_size + q_size * hidden_dim
-
-
-def ssm_block_param_count(*, hidden_dim: int, ssm) -> int:
-    """Weights of one state-space mixer block (Mamba-1 scan or Mamba-2 SSD)."""
-    hidden_dim = int(hidden_dim)
-    d_inner = int(ssm.resolve_d_inner(hidden_dim))
-    d_state = int(ssm.d_state)
-    d_conv = int(ssm.d_conv)
-    if str(ssm.variant).lower() == "mamba2":
-        n_groups = int(ssm.n_groups)
-        n_heads = int(ssm.n_heads)
-        conv_channels = d_inner + 2 * n_groups * d_state
-        return (
-            hidden_dim * (2 * d_inner + 2 * n_groups * d_state + n_heads)
-            + conv_channels * d_conv
-            + d_inner * hidden_dim
-            + 3 * n_heads  # A_log, D, dt_bias
-        )
-    dt_rank = int(ssm.dt_rank)
-    return (
-        hidden_dim * 2 * d_inner
-        + d_inner * d_conv
-        + d_inner * (dt_rank + 2 * d_state)
-        + dt_rank * d_inner
-        + d_inner * d_state  # A
-        + d_inner  # D
-        + d_inner * hidden_dim
-    )
-
-
-def linear_attention_block_param_count(*, hidden_dim: int, linear_attention) -> int:
-    """Weights of one linear-attention (gated delta rule) block."""
-    hidden_dim = int(hidden_dim)
-    key_dim = int(linear_attention.key_dim)
-    value_dim = int(linear_attention.value_dim)
-    num_value_heads = int(linear_attention.num_value_heads)
-    qkv_out = 2 * key_dim + value_dim
-    if bool(linear_attention.output_gate):
-        qkv_out += value_dim
-    gate_out = num_value_heads * (2 if bool(linear_attention.decay_gate) else 1)
-    return (
-        hidden_dim * qkv_out
-        + hidden_dim * gate_out
-        + (2 * key_dim + value_dim) * int(linear_attention.conv_kernel)
-        + value_dim * hidden_dim
-        + 2 * num_value_heads  # A_log, dt_bias
-    )
-
-
-def short_conv_block_param_count(*, hidden_dim: int, short_conv) -> int:
-    """Weights of one short causal depthwise-conv mixer block."""
-    hidden_dim = int(hidden_dim)
-    conv_dim = int(short_conv.conv_dim)
-    return (
-        hidden_dim * int(short_conv.in_proj_streams) * conv_dim
-        + conv_dim * int(short_conv.kernel_size)
-        + conv_dim * hidden_dim
-    )
-
-
-def ffn_param_count(*, hidden_dim: int, intermediate_size: int, gated: bool) -> int:
-    """Weights of one FFN: gate+up+down when gated, up+down otherwise."""
-    return (3 if gated else 2) * int(hidden_dim) * int(intermediate_size)
-
-
-def _layer_ffn_param_count(model, layer_idx: int, block_kind: str, *, gated: bool) -> int:
-    hidden_dim = int(model.hidden_dim)
-    if model.moe_layer_mask[layer_idx]:
-        moe = model.moe
-        shared_dim = int(model.ffn_dims.get("shared_expert", moe.moe_intermediate_size))
-        params = int(moe.num_experts) * ffn_param_count(
-            hidden_dim=hidden_dim, intermediate_size=moe.moe_intermediate_size, gated=gated
-        )
-        params += hidden_dim * int(moe.num_experts)  # router
-        params += int(moe.n_shared_experts) * ffn_param_count(
-            hidden_dim=hidden_dim, intermediate_size=shared_dim, gated=gated
-        )
-        return params
-    return ffn_param_count(
-        hidden_dim=hidden_dim,
-        intermediate_size=model.ffn_dim_for(block_kind),
-        gated=gated,
-    )
-
-
-def model_raw_param_count(model) -> int:
-    """Total RAW parameters of an LLM config (D2 total, ADJ-2 raw).
-
-    Counts weight matrices only: embeddings (twice when untied), the mixer
-    block of every layer the layer plan names, and the FFN / MoE block that
-    layer carries. Depth-shared groups (ADJ-3) store their tensors once and
-    pay only the per-invocation LoRA on every later layer of the group.
-
-    Norms, biases and rotary tables are omitted: they are under 0.1% of every
-    model in the matrix, and the P6.1 gate that consumes this runs at 3%.
-    """
-    if is_vit_style(model.model_type):
-        raise ValueError(
-            "model_raw_param_count counts LLM configs; a ViT encoder's census "
-            "lives in vit_patch_embed_param_count / vit_head_param_count."
-        )
-    hidden_dim = int(model.hidden_dim)
-    gated = uses_gated_mlp(model.model_type, getattr(model, "swiglu_mlp", False))
-
-    total = int(model.vocab_size) * hidden_dim
-    if not bool(model.tied_embeddings):
-        total += int(model.vocab_size) * hidden_dim
-
-    shared_repeats = {}
-    for group in getattr(model, "shared_weight_groups", ()) or ():
-        for layer_idx in group.layers[1:]:
-            shared_repeats[int(layer_idx)] = group
-
-    for layer_idx, block_kinds in enumerate(model.layer_mixers):
-        group = shared_repeats.get(layer_idx)
-        if group is not None:
-            if group.lora_rank:
-                # Per-invocation LoRA projectors: one down, one up.
-                total += 2 * hidden_dim * int(group.lora_rank)
-            continue
-        for block_kind in block_kinds:
-            if block_kind == "attention":
-                total += attention_block_param_count(
-                    hidden_dim=hidden_dim, attention=model.attention
-                )
-            elif block_kind == "ssm":
-                total += ssm_block_param_count(hidden_dim=hidden_dim, ssm=model.ssm)
-            elif block_kind == "linear_attn":
-                total += linear_attention_block_param_count(
-                    hidden_dim=hidden_dim, linear_attention=model.linear_attention
-                )
-            elif block_kind == "short_conv":
-                total += short_conv_block_param_count(
-                    hidden_dim=hidden_dim, short_conv=model.short_conv
-                )
-            elif block_kind in ("ffn", "moe"):
-                total += _layer_ffn_param_count(model, layer_idx, block_kind, gated=gated)
-            else:
-                raise ValueError(f"unknown block kind {block_kind!r} in the layer plan")
-        if model.ffn_per_layer:
-            total += _layer_ffn_param_count(model, layer_idx, block_kinds[0], gated=gated)
-
-    return int(total)
-
-
-def mla_attention_param_sizes(
-    hidden_dim,
-    num_heads,
-    q_lora_rank,
-    kv_lora_rank,
-    qk_nope_head_dim,
-    qk_rope_head_dim,
-    v_head_dim,
-):
-    groups = mla_attention_param_groups(
-        hidden_dim,
-        num_heads,
-        q_lora_rank,
-        kv_lora_rank,
-        qk_nope_head_dim,
-        qk_rope_head_dim,
-        v_head_dim,
-    )
-    qk_head_dim, q_size, v_size, kv_up_size = mla_dim_sizes(
-        num_heads,
-        qk_nope_head_dim,
-        qk_rope_head_dim,
-        v_head_dim,
-    )
-    d_proj = groups["d_proj_q"] + groups["d_proj_kv"]
-    u_proj_q = groups["u_proj_q_nope"] + groups["u_proj_q_rope"]
-    u_proj_kv = groups["u_proj_k_nope"] + groups["u_proj_v"]
-    out_proj = groups["out_proj"]
-    return {
-        "d_proj": d_proj,
-        "u_proj_q": u_proj_q,
-        "u_proj_kv": u_proj_kv,
-        "out_proj": out_proj,
-        "qk_head_dim": qk_head_dim,
-        "q_size": q_size,
-        "v_size": v_size,
-        "kv_up_size": kv_up_size,
-        "projection_stage": groups["projection_stage"],
-        "attention_stage": groups["attention_stage"],
-        "output_stage": groups["output_stage"],
-        "total": d_proj + u_proj_q + u_proj_kv + out_proj,
-    }
-
-
-def mla_attention_params_per_rank(
-    hidden_dim,
-    num_heads,
-    q_lora_rank,
-    kv_lora_rank,
-    qk_nope_head_dim,
-    qk_rope_head_dim,
-    v_head_dim,
-    *,
-    tp=1,
-):
-    groups = mla_attention_param_groups(
-        hidden_dim,
-        num_heads,
-        q_lora_rank,
-        kv_lora_rank,
-        qk_nope_head_dim,
-        qk_rope_head_dim,
-        v_head_dim,
-    )
-    tp = max(1, int(tp))
-    sharded = (
-        groups["u_proj_q_nope"]
-        + groups["u_proj_q_rope"]
-        + groups["u_proj_k_nope"]
-        + groups["u_proj_v"]
-        + groups["out_proj"]
-    ) / float(tp)
-    replicated = groups["d_proj_q"] + groups["d_proj_kv"]
-    return {
-        "replicated": replicated,
-        "sharded": sharded,
-        "total": replicated + sharded,
-    }
-
-
-def mla_attention_param_groups(
-    hidden_dim,
-    num_heads,
-    q_lora_rank,
-    kv_lora_rank,
-    qk_nope_head_dim,
-    qk_rope_head_dim,
-    v_head_dim,
-):
-    """Return exact MLA parameter groups used by the training/inference model."""
-    hidden_dim = int(hidden_dim)
-    num_heads = int(num_heads)
-    q_lora_rank = int(q_lora_rank)
-    kv_lora_rank = int(kv_lora_rank)
-    qk_nope_head_dim = int(qk_nope_head_dim)
-    qk_rope_head_dim = int(qk_rope_head_dim)
-    v_head_dim = int(v_head_dim)
-
-    groups = {
-        "d_proj_q": hidden_dim * q_lora_rank,
-        "d_proj_kv": hidden_dim * (kv_lora_rank + qk_rope_head_dim),
-        "u_proj_q_nope": q_lora_rank * num_heads * qk_nope_head_dim,
-        "u_proj_q_rope": q_lora_rank * num_heads * qk_rope_head_dim,
-        "u_proj_k_nope": kv_lora_rank * num_heads * qk_nope_head_dim,
-        "u_proj_v": kv_lora_rank * num_heads * v_head_dim,
-        "out_proj": num_heads * v_head_dim * hidden_dim,
-    }
-    groups["projection_stage"] = (
-        groups["d_proj_q"]
-        + groups["d_proj_kv"]
-        + groups["u_proj_q_nope"]
-        + groups["u_proj_q_rope"]
-        + groups["u_proj_k_nope"]
-        + groups["u_proj_v"]
-    )
-    groups["attention_stage"] = 0
-    groups["output_stage"] = groups["out_proj"]
-    groups["total"] = (
-        groups["projection_stage"] + groups["attention_stage"] + groups["output_stage"]
-    )
-    return groups
-
-
-def mla_kv_cache_token_bytes(
-    batch_size,
-    qk_rope_head_dim,
-    precision_bytes,
-    *,
-    kv_lora_rank,
-):
-    """Return per-token MLA KV-cache bytes for the latent-cache decode contract."""
-    return (
-        int(batch_size)
-        * (int(kv_lora_rank) + int(qk_rope_head_dim))
-        * float(precision_bytes)
-    )
-
-
-def mla_runtime_proxy_sizes(
-    num_heads,
-    q_lora_rank,
-    kv_lora_rank,
-    qk_nope_head_dim,
-    qk_rope_head_dim,
-    v_head_dim,
-):
-    """Return proxy stage-output widths for the selected MLA runtime contract."""
-    qk_head_dim, q_size, _v_size, kv_up_size = mla_dim_sizes(
-        num_heads,
-        qk_nope_head_dim,
-        qk_rope_head_dim,
-        v_head_dim,
-    )
-    qkv_output_size = int(q_lora_rank) + int(kv_lora_rank) + int(qk_rope_head_dim) + int(q_size) + int(kv_up_size)
-    attention_output_size = int(v_head_dim)
-    output_proj_input_size = int(num_heads) * int(v_head_dim)
-    return {
-        "qkv_output_size": qkv_output_size,
-        "attention_output_size": attention_output_size,
-        "output_proj_input_size": output_proj_input_size,
-    }
-
-
-def mla_decode_runtime_proxy_sizes(
-    num_heads,
-    q_lora_rank,
-    kv_lora_rank,
-    qk_nope_head_dim,
-    qk_rope_head_dim,
-    v_head_dim,
-):
-    """Return proxy stage-output widths for the latent-cache MLA decode path."""
-    qk_head_dim, q_size, _v_size, _kv_up_size = mla_dim_sizes(
-        num_heads,
-        qk_nope_head_dim,
-        qk_rope_head_dim,
-        v_head_dim,
-    )
-    q_absorb_size = int(num_heads) * int(kv_lora_rank)
-    qkv_output_size = (
-        int(q_lora_rank)
-        + int(kv_lora_rank)
-        + int(qk_rope_head_dim)
-        + int(q_size)
-        + q_absorb_size
-    )
-    attention_output_size = int(kv_lora_rank)
-    return {
-        "qkv_output_size": qkv_output_size,
-        "attention_output_size": attention_output_size,
-        "output_proj_input_size": int(num_heads) * int(v_head_dim),
-    }
-
-
-def mla_runtime_op_shapes(
-    *,
-    batch_size,
-    query_seq_len,
-    hidden_dim,
-    num_heads,
-    q_lora_rank,
-    kv_lora_rank,
-    qk_nope_head_dim,
-    qk_rope_head_dim,
-    v_head_dim,
-):
-    """Return MLA component GEMM shapes for the training/prefill runtime path."""
-    qk_head_dim = int(qk_nope_head_dim) + int(qk_rope_head_dim)
-    return OrderedDict(
-        {
-            "D_proj_q": (batch_size, query_seq_len, hidden_dim, q_lora_rank),
-            "D_proj_kv": (
-                batch_size,
-                query_seq_len,
-                hidden_dim,
-                int(kv_lora_rank) + int(qk_rope_head_dim),
-            ),
-            "U_proj_q": (
-                batch_size,
-                query_seq_len,
-                q_lora_rank,
-                int(num_heads) * qk_head_dim,
-            ),
-            "U_proj_kv": (
-                batch_size,
-                query_seq_len,
-                kv_lora_rank,
-                int(num_heads) * (int(qk_nope_head_dim) + int(v_head_dim)),
-            ),
-        }
-    )
-
-
-def mla_decode_runtime_op_shapes(
-    *,
-    batch_size,
-    query_seq_len,
-    hidden_dim,
-    num_heads,
-    q_lora_rank,
-    kv_lora_rank,
-    qk_nope_head_dim,
-    qk_rope_head_dim,
-    v_head_dim,
-):
-    """Return MLA decode GEMM shapes for the vLLM-style latent-cache path."""
-    qk_head_dim = int(qk_nope_head_dim) + int(qk_rope_head_dim)
-    return OrderedDict(
-        {
-            "D_proj_q": (batch_size, query_seq_len, hidden_dim, q_lora_rank),
-            "D_proj_kv": (
-                batch_size,
-                query_seq_len,
-                hidden_dim,
-                int(kv_lora_rank) + int(qk_rope_head_dim),
-            ),
-            "U_proj_q": (
-                batch_size,
-                query_seq_len,
-                q_lora_rank,
-                int(num_heads) * qk_head_dim,
-            ),
-            "Q_absorb": (
-                batch_size,
-                query_seq_len,
-                int(qk_nope_head_dim),
-                int(num_heads) * int(kv_lora_rank),
-            ),
-            "U_proj_v": (
-                batch_size,
-                query_seq_len,
-                int(kv_lora_rank),
-                int(num_heads) * int(v_head_dim),
-            ),
-        }
-    )
-
-
-def mla_activation_tensor_bytes(
-    *,
-    batch_size,
-    seq_len,
-    key_seq_len=None,
-    hidden_dim,
-    intermediate_size,
-    num_heads,
-    q_lora_rank,
-    kv_lora_rank,
-    qk_nope_head_dim,
-    qk_rope_head_dim,
-    v_head_dim,
-    precision_bytes,
-    model_type="gpt",
-    swiglu_mlp=False,
-    flash_attention=False,
-    full_recomputation=False,
-    tp=1,
-    cp=1,
-):
-    """Approximate MLA activation sizing using the selected RAPID MLA runtime tensors.
-
-    The helper intentionally models the *local* per-rank activation footprint:
-
-    - ``seq_len`` is the local query length seen by the rank.
-    - ``key_seq_len`` is the visible key length for attention. When omitted, it
-      defaults to the full prefill/training context reconstructed from
-      ``seq_len * cp``.
-    - TP shards head-dependent and low-rank latent tensors. CP shards the query
-      token dimension while leaving the visible key length full during
-      training/prefill (matching the current CP attention abstraction).
-    """
-    batch_size = int(batch_size)
-    seq_len = int(seq_len)
-    tp = max(1, int(tp))
-    cp = max(1, int(cp))
-    hidden_dim = int(hidden_dim)
-    num_heads = int(num_heads)
-    q_lora_rank = int(q_lora_rank)
-    kv_lora_rank = int(kv_lora_rank)
-    qk_nope_head_dim = int(qk_nope_head_dim)
-    qk_rope_head_dim = int(qk_rope_head_dim)
-    v_head_dim = int(v_head_dim)
-    if key_seq_len is None:
-        key_seq_len = seq_len * cp
-    key_seq_len = int(key_seq_len)
-    projected_dim = (
-        2 * int(intermediate_size)
-        if uses_gated_mlp(model_type, swiglu_mlp=swiglu_mlp)
-        else int(intermediate_size)
-    )
-
-    local_heads = int(math.ceil(float(num_heads) / float(tp)))
-    qk_head_dim = qk_nope_head_dim + qk_rope_head_dim
-
-    hidden_bytes = batch_size * seq_len * hidden_dim * precision_bytes
-    q_down_bytes = batch_size * seq_len * q_lora_rank * precision_bytes
-    kv_down_bytes = batch_size * seq_len * (kv_lora_rank + qk_rope_head_dim) * precision_bytes
-    q_up_bytes = batch_size * seq_len * local_heads * qk_head_dim * precision_bytes
-    kv_up_bytes = batch_size * seq_len * local_heads * (qk_nope_head_dim + v_head_dim) * precision_bytes
-    qkv_bytes = q_down_bytes + kv_down_bytes + q_up_bytes + kv_up_bytes
-    attn_ctx_bytes = batch_size * local_heads * seq_len * v_head_dim * precision_bytes
-    attn_score_bytes = 0.0
-    if not flash_attention:
-        attn_score_bytes = batch_size * local_heads * seq_len * key_seq_len * precision_bytes
-    ffn_bytes = (batch_size * seq_len * projected_dim * precision_bytes) / float(max(1, tp))
-
-    # Training stores the hidden-state boundaries plus MLA latent intermediates.
-    if full_recomputation:
-        training_bytes = (2.0 * hidden_bytes) + qkv_bytes + attn_ctx_bytes
-    else:
-        training_bytes = (4.0 * hidden_bytes) + qkv_bytes + attn_ctx_bytes + attn_score_bytes + ffn_bytes
-
-    inference_peak_bytes = max(hidden_bytes, qkv_bytes, attn_ctx_bytes, attn_score_bytes, ffn_bytes)
-    return {
-        "hidden_bytes": float(hidden_bytes),
-        "qkv_bytes": float(qkv_bytes),
-        "attention_ctx_bytes": float(attn_ctx_bytes),
-        "attention_score_bytes": float(attn_score_bytes),
-        "ffn_bytes": float(ffn_bytes),
-        "training_bytes": float(training_bytes),
-        "inference_peak_bytes": float(inference_peak_bytes),
-    }
-
-
-def attention_kv_cache_token_bytes(
-    attention_type,
-    *,
-    batch_size,
-    kv_heads,
-    head_dim,
-    precision_bytes,
-    kv_lora_rank=None,
-    num_heads=None,
-    qk_nope_head_dim=None,
-    qk_rope_head_dim=None,
-    v_head_dim=None,
-):
-    if str(attention_type or "").lower() == "mla":
-        return mla_kv_cache_token_bytes(
-            batch_size=batch_size,
-            kv_lora_rank=kv_lora_rank,
-            qk_rope_head_dim=qk_rope_head_dim,
-            precision_bytes=precision_bytes,
-        )
-    return kv_cache_token_bytes(
-        batch_size=batch_size,
-        kv_heads=kv_heads,
-        head_dim=head_dim,
-        precision_bytes=precision_bytes,
-    )
 
 
 def multihead_decoder_gemm(self, batch_size, seq_len, d_model, num_heads, kv_heads, intermediate_size, vocab_size, model_type="gpt"):
@@ -731,15 +93,6 @@ def multihead_decoder_gemm(self, batch_size, seq_len, d_model, num_heads, kv_hea
 
 
     """
-    # A pure-recurrence stack declares no attention block at all, so it has no
-    # heads to share and no kv_heads to divide by. Fall the KV grouping back to
-    # one group per head; every attention GEMM below is then shaped from a head
-    # count of 0 and contributes nothing, which is the honest census for a model
-    # whose layers are all mixers.
-    if not num_heads:
-        kv_heads = kv_heads or 1
-    elif kv_heads is None:
-        kv_heads = num_heads
     assert num_heads % kv_heads == 0, "num_heads must be divisible by kv_heads"
     head_dim, q_size, kv_size = attention_dim_sizes(
         d_model,
@@ -750,83 +103,29 @@ def multihead_decoder_gemm(self, batch_size, seq_len, d_model, num_heads, kv_hea
     shared_heads = num_heads // kv_heads # how many heads share the same K,V
     gemms = OrderedDict()
 
-    attention_type = str(getattr(self, "attention_type", "mha")).lower()
+    gemms["qkv_proj"] = (batch_size, seq_len, d_model, q_size + 2 * kv_size)
 
-    if attention_type == "mla":
-        qk_head_dim, _q_size_mla, _v_size_mla, _kv_up_size = mla_dim_sizes(
-            num_heads,
-            self.qk_nope_head_dim,
-            self.qk_rope_head_dim,
-            self.v_head_dim,
-        )
-        runtime_ops = mla_runtime_op_shapes(
-            batch_size=batch_size,
-            query_seq_len=seq_len,
-            hidden_dim=d_model,
-            num_heads=num_heads,
-            q_lora_rank=self.q_lora_rank,
-            kv_lora_rank=self.kv_lora_rank,
-            qk_nope_head_dim=self.qk_nope_head_dim,
-            qk_rope_head_dim=self.qk_rope_head_dim,
-            v_head_dim=self.v_head_dim,
-        )
-        gemms.update(runtime_ops)
-        proxy_sizes = mla_runtime_proxy_sizes(
-            num_heads,
-            self.q_lora_rank,
-            self.kv_lora_rank,
-            self.qk_nope_head_dim,
-            self.qk_rope_head_dim,
-            self.v_head_dim,
-        )
+    gemms["attention_score"] = (
+        batch_size * kv_heads,
+        seq_len * shared_heads,
+        head_dim,
+        seq_len,
+    )
 
-        gemms["qkv_proj"] = (batch_size, seq_len, d_model, proxy_sizes["qkv_output_size"])
-        gemms["attention_score"] = (
-            batch_size * num_heads,
-            seq_len,
-            qk_head_dim,
-            seq_len,
-        )
-        gemms["attention_output"] = (
-            batch_size * num_heads,
-            seq_len,
-            seq_len,
-            proxy_sizes["attention_output_size"],
-        )
-        gemms["output_proj"] = (
-            batch_size,
-            seq_len,
-            proxy_sizes["output_proj_input_size"],
-            d_model,
-        )
-    else:
-        gemms["qkv_proj"] = (batch_size, seq_len, d_model, q_size + 2 * kv_size)
-
-        gemms["attention_score"] = (
-            batch_size * kv_heads,
-            seq_len * shared_heads,
-            head_dim,
-            seq_len,
-        )
-
-        gemms["attention_output"] = (
-            batch_size * kv_heads,
-            seq_len * shared_heads,
-            seq_len,
-            head_dim,
-        )
-        gemms["output_proj"] = (batch_size, seq_len, q_size, d_model)
-    if uses_gated_mlp(model_type, swiglu_mlp=getattr(self, "swiglu_mlp", False)):
+    gemms["attention_output"] = (
+        batch_size * kv_heads,
+        seq_len * shared_heads,
+        seq_len,
+        head_dim,
+    )
+    gemms["output_proj"] = (batch_size, seq_len, q_size, d_model)
+    if is_llama_style(model_type):
         projected_dim = 2 * intermediate_size
     else:
         projected_dim = intermediate_size
     if self.use_moe:
         moe_intermediate = int(getattr(self, "moe_intermediate_size", intermediate_size))
-        projected_dim = (
-            2 * moe_intermediate
-            if uses_gated_mlp(model_type, swiglu_mlp=getattr(self, "swiglu_mlp", False))
-            else moe_intermediate
-        )
+        projected_dim = 2 * moe_intermediate if is_llama_style(model_type) else moe_intermediate
         # MoE GEMM shapes use token-owner dimensions; token dispatch is modeled in timing logic.
         gemms["ffn1"] = (batch_size, seq_len, d_model, projected_dim)
         gemms["ffn2"] = (batch_size, seq_len, moe_intermediate, d_model)
@@ -834,12 +133,7 @@ def multihead_decoder_gemm(self, batch_size, seq_len, d_model, num_heads, kv_hea
         gemms["ffn1"] = (batch_size, seq_len, d_model, projected_dim)
         gemms["ffn2"] = (batch_size, seq_len, intermediate_size, d_model) 
     gemms["linear"] = (batch_size, seq_len, d_model, vocab_size)
-    gemms["router"] = (
-        batch_size,
-        seq_len,
-        d_model,
-        getattr(self, "moe_num_experts", getattr(self, "num_experts", 1)),
-    )
+    gemms["router"] = (batch_size, seq_len, d_model, self.moe_num_experts) 
 
     return gemms
 
@@ -870,9 +164,9 @@ def process_gemm_shapes(self, batch_size, seq_len, d_model, num_heads, kv_heads,
     )
 
     processed = OrderedDict()
-    attention_keys = ATTENTION_GEMM_KEYS
     for key, shape in gemm_shapes_4d.items():
-        if key in attention_keys:
+        
+        if key in ATTENTION_GEMM_KEYS:
             processed[key] = tuple(shape)
         else:
             processed[key] = reshape_gemm_to_3d(shape)
@@ -882,7 +176,6 @@ def process_gemm_shapes(self, batch_size, seq_len, d_model, num_heads, kv_heads,
 def get_transformer_mem_layer(
     dp,
     tp,
-    cp=1,
     pp=1,
     mb=1,
     batch_size=1,
@@ -897,82 +190,39 @@ def get_transformer_mem_layer(
     flash_attention=False,
     full_recomputation=False,
     model_type="gpt",
-    attention_type="mha",
-    q_lora_rank=None,
-    kv_lora_rank=None,
-    qk_nope_head_dim=None,
-    qk_rope_head_dim=None,
-    v_head_dim=None,
-    run_type="training",
-    key_seq_len=None,
-    swiglu_mlp=False,
 ):  #  https://arxiv.org/pdf/2205.05198. https://shjwudp.github.io/blog/2023/gpt-training-memory-estimation-nemo-training-practice/
     """Approximate transformer-layer memory sizing for training/inference."""
     #Activations refer to output activations that need to be stored
 
-    if str(attention_type or "").lower() == "mla":
-        mla_activation = mla_activation_tensor_bytes(
-            batch_size=batch_size,
-            seq_len=seq_len,
-            key_seq_len=key_seq_len,
-            hidden_dim=hidden_dim,
-            intermediate_size=intermediate_size,
-            num_heads=n_heads,
-            q_lora_rank=q_lora_rank,
-            kv_lora_rank=kv_lora_rank,
-            qk_nope_head_dim=qk_nope_head_dim,
-            qk_rope_head_dim=qk_rope_head_dim,
-            v_head_dim=v_head_dim,
-            precision_bytes=precision.activations,
-            model_type=model_type,
-            flash_attention=flash_attention,
-            full_recomputation=full_recomputation,
-            tp=tp,
-            cp=cp,
-        )
-        act_memory_layer = mla_activation["training_bytes"]
-        act_memory_layer_inf = mla_activation["inference_peak_bytes"]
+    if full_recomputation:
+        act_memory_layer = seq_len * batch_size * hidden_dim * (2 ) * (precision.activations / 2) #full recompute:
+    elif flash_attention:
+        act_memory_layer = seq_len * batch_size * hidden_dim * (34 / tp ) * (precision.activations / 2) #assuming selective recompute
     else:
-        if full_recomputation:
-            act_memory_layer = seq_len * batch_size * hidden_dim * (2 ) * (precision.activations / 2) #full recompute:
-        elif flash_attention:
-            act_memory_layer = seq_len * batch_size * hidden_dim * (34 / tp ) * (precision.activations / 2) #assuming selective recompute
-        else:
-            act_memory_layer = seq_len * batch_size * hidden_dim * (34 / tp + 5 * n_heads * seq_len/(hidden_dim * tp) ) * (precision.activations / 2)
+        act_memory_layer = seq_len * batch_size * hidden_dim * (34 / tp + 5 * n_heads * seq_len/(hidden_dim * tp) ) * (precision.activations / 2)
 
-        act_memory_layer_inf = seq_len * batch_size * intermediate_size / tp * precision.activations  #inference max activation memory, no need to store for backpropagation
-    ffn_proj_factor = 3 if uses_gated_mlp(model_type, swiglu_mlp=swiglu_mlp) else 2
+    act_memory_layer_inf = seq_len * batch_size * intermediate_size / tp * precision.activations  #inference max activation memory, no need to store for backpropagation
+    ffn_proj_factor = 3 if is_llama_style(model_type) else 2
 
     if kv_heads is None:
         kv_heads = n_heads
-    if str(attention_type or "").lower() == "mla":
-        attention_params_per_rank = mla_attention_params_per_rank(
-            hidden_dim,
-            n_heads,
-            q_lora_rank,
-            kv_lora_rank,
-            qk_nope_head_dim,
-            qk_rope_head_dim,
-            v_head_dim,
-            tp=tp,
-        )["total"]
-    else:
+    if is_glm_style(model_type):
         head_dim = resolve_head_dim(hidden_dim, n_heads, head_dim=head_dim)
         q_size = n_heads * head_dim
         kv_size = kv_heads * head_dim
-        attention_params_per_rank = ((hidden_dim * (q_size + 2 * kv_size)) + (q_size * hidden_dim)) / tp
+        attention_params = (hidden_dim * (q_size + 2 * kv_size)) + (q_size * hidden_dim)
+    else:
+        attention_params = 4 * hidden_dim * hidden_dim
 
-    transformer_param_layer = attention_params_per_rank + (
-        intermediate_size * ffn_proj_factor * hidden_dim / tp
-    )  # weights Wq,Wk,Wv,Wo,ffn per rank
+    transformer_param_layer = attention_params + intermediate_size * ffn_proj_factor * hidden_dim  # weights Wq,Wk,Wv,Wo,ffn
 
-    optimizer_mem = (precision.optimizer_states * 2 + precision.activations) * transformer_param_layer # don't divide by dp for DDP, NeMo ZeRO-1 optimizer style
-    tensor_weight_memory_layer = transformer_param_layer * precision.parameters #weight memory
+    optimizer_mem = (precision.optimizer_states * 2 + precision.activations) * transformer_param_layer / tp # don't divide by dp for DDP, NeMo ZeRO-1 optimizer style
+    tensor_weight_memory_layer = transformer_param_layer * precision.parameters / tp #weight memory
     # master_parameters is set to 0 by default, so this works.
-    master_weight_memory_layer = transformer_param_layer * precision.master_parameters
+    master_weight_memory_layer = transformer_param_layer * precision.master_parameters / tp
     weight_memory_layer = tensor_weight_memory_layer + master_weight_memory_layer
     
-    gradient_mem = transformer_param_layer * precision.gradients  # gradient buffers scaled by precision
+    gradient_mem = transformer_param_layer * precision.gradients / tp  # gradient buffers scaled by precision
     # precision has been replaced with a class that has many different precision types.
     # furthemore, we have added this "master weight" copy for weights that are stored in FP32 optionally.
     # for weight_memory_layer it makes sense to just add them together. But I can see it's only really used in infernece?
@@ -1094,59 +344,78 @@ def estimate_inference_memory(exp_hw_config, exp_model_config, **kwargs):
 
     prefill_peak_gb = 0.0
     if prefill_len > 0:
-        if tc.ssm is not None and tc.cim_model is None:
-            (workload, _), _ = tc._prepare_layer_plan_graphs(
-                batch_size=batch_size, seq_len=prefill_len, total_seq_len=seq_len)
-        else:
-            transformer_timings, node_breakdown = tc.compute_all_gemm_and_node_times(
+        transformer_timings, node_breakdown = tc.compute_all_gemm_and_node_times(
+            batch_size,
+            vocab_size,
+            hidden_dim,
+            prefill_len,
+            num_heads,
+            kv_heads,
+            intermediate_size,
+            num_SMs,
+            use_moe_override=False,
+        )
+        moe_transformer_timings = None
+        moe_node_breakdown = None
+        if tc.use_moe and any(getattr(tc, "moe_layer_mask", []) or []):
+            moe_transformer_timings, moe_node_breakdown = tc.compute_all_gemm_and_node_times(
                 batch_size,
                 vocab_size,
                 hidden_dim,
                 prefill_len,
                 num_heads,
                 kv_heads,
-                intermediate_size,
+                tc.moe_intermediate_size,
                 num_SMs,
-                use_moe_override=False,
+                use_moe_override=True,
             )
-            moe_transformer_timings = None
-            moe_node_breakdown = None
-            if tc.use_moe and any(getattr(tc, "moe_layer_mask", []) or []):
-                moe_transformer_timings, moe_node_breakdown = tc.compute_all_gemm_and_node_times(
-                    batch_size,
-                    vocab_size,
-                    hidden_dim,
-                    prefill_len,
-                    num_heads,
-                    kv_heads,
-                    tc.moe_intermediate_size,
-                    num_SMs,
-                    use_moe_override=True,
-                )
-            workload, _ = tc._prepare_execution_graphs(
-                node_breakdown=node_breakdown,
-                transformer_timings=transformer_timings,
-                moe_node_breakdown=moe_node_breakdown,
-                moe_transformer_timings=moe_transformer_timings,
-                batch_size=batch_size,
-                seq_len=prefill_len,
-                hidden_dim=hidden_dim,
-                intermediate_size=intermediate_size,
-                vocab_size=vocab_size,
-                include_pipeline_backward=False,
-                include_transformer_backward=False,
-            )
-        dispatcher = LLMExecutionDispatcher(tc, workload)
-        prefill_program = dispatcher.build_flat_program_for_memory()
+        (
+            pipeline_graph,
+            pipeline_root,
+            _,
+            _,
+            transformer_graph,
+            transformer_forward_root,
+            transformer_backward_root,
+            moe_transformer_graph,
+            moe_transformer_forward_root,
+            moe_transformer_backward_root,
+            interconnect_params,
+        ) = tc._prepare_execution_graphs(
+            node_breakdown=node_breakdown,
+            transformer_timings=transformer_timings,
+            moe_node_breakdown=moe_node_breakdown,
+            moe_transformer_timings=moe_transformer_timings,
+            batch_size=batch_size,
+            seq_len=prefill_len,
+            hidden_dim=hidden_dim,
+            intermediate_size=intermediate_size,
+            vocab_size=vocab_size,
+            include_pipeline_backward=False,
+            include_transformer_backward=False,
+        )
+        dispatcher = LLMExecutionDispatcher(
+            time_calc=tc,
+            pipeline_graph=pipeline_graph,
+            pipeline_root=pipeline_root,
+            interconnect_params=interconnect_params,
+            transformer_graph=transformer_graph,
+            transformer_forward_root=transformer_forward_root,
+            transformer_backward_root=transformer_backward_root,
+            moe_transformer_graph=moe_transformer_graph,
+            moe_transformer_forward_root=moe_transformer_forward_root,
+            moe_transformer_backward_root=moe_transformer_backward_root,
+        )
+        prefill_root = dispatcher.build_flattened_root_for_memory()
         prefill_memory_data = mem_estimator.build_memory_data(
             mode="inference",
             batch_size=batch_size,
             seq_len=prefill_len,
-            kv_cache_tokens=0 if getattr(tc, "disable_kv_cache", False) else prefill_len,
+            kv_cache_tokens=prefill_len,
         )
-        tc.workload = workload
+        tc.pipeline_graph = pipeline_graph
         _, prefill_peak_gb = mem_estimator.simulate_peak(
-            prefill_program,
+            prefill_root,
             prefill_memory_data,
             mode="inference",
             filename="memory_graph_prefill",
@@ -1165,23 +434,46 @@ def estimate_inference_memory(exp_hw_config, exp_model_config, **kwargs):
             vocab_size=vocab_size,
             model_type=tc.model_type,
         )
-        (decode_workload, _), _ = tc.prepare_decode_graphs(
+        (
+            decode_pipeline_graph,
+            decode_pipeline_root,
+            _,
+            _,
+            decode_transformer_graph,
+            decode_transformer_forward_root,
+            decode_transformer_backward_root,
+            decode_moe_transformer_graph,
+            decode_moe_transformer_forward_root,
+            decode_moe_transformer_backward_root,
+            decode_interconnect_params,
+        ), _ = tc.prepare_decode_graphs(
             batch_size=batch_size,
             total_seq_len=seq_len,
             gemm_shapes=decode_gemm_shapes,
         )
-        decode_dispatcher = LLMExecutionDispatcher(tc, decode_workload)
-        decode_program = decode_dispatcher.build_flat_program_for_memory()
+        decode_dispatcher = LLMExecutionDispatcher(
+            time_calc=tc,
+            pipeline_graph=decode_pipeline_graph,
+            pipeline_root=decode_pipeline_root,
+            interconnect_params=decode_interconnect_params,
+            transformer_graph=decode_transformer_graph,
+            transformer_forward_root=decode_transformer_forward_root,
+            transformer_backward_root=decode_transformer_backward_root,
+            moe_transformer_graph=decode_moe_transformer_graph,
+            moe_transformer_forward_root=decode_moe_transformer_forward_root,
+            moe_transformer_backward_root=decode_moe_transformer_backward_root,
+        )
+        decode_root = decode_dispatcher.build_flattened_root_for_memory()
         decode_memory_data = mem_estimator.build_memory_data(
             mode="inference",
             batch_size=batch_size,
             seq_len=1,
             gemm_shapes=decode_gemm_shapes,
-            kv_cache_tokens=0 if getattr(tc, "disable_kv_cache", False) else seq_len,
+            kv_cache_tokens=seq_len,
         )
-        tc.workload = decode_workload
+        tc.pipeline_graph = decode_pipeline_graph
         _, decode_peak_gb = mem_estimator.simulate_peak(
-            decode_program,
+            decode_root,
             decode_memory_data,
             mode="inference",
             filename="memory_graph_decode",
@@ -1219,14 +511,7 @@ def _test_mem_req_total(exp_hw_config, exp_model_config, **kwargs):
 # ====================================================================
 
 def kv_cache_token_bytes(batch_size, kv_heads, head_dim, precision_bytes):
-    """Return total bytes to store K+V for a single new token.
-
-    A model with no attention block caches nothing: there is no K and no V to
-    hold, so the answer is 0 bytes rather than an error about a head count that
-    does not exist for it.
-    """
-    if not kv_heads or not head_dim:
-        return 0
+    """Return total bytes to store K+V for a single new token."""
     return batch_size * kv_heads * head_dim * precision_bytes * 2
 
 
@@ -1251,11 +536,6 @@ def autoregressive_decoder_gemm(self, batch_size, current_seq_len, d_model, num_
     Returns:
         OrderedDict: GEMM shapes [M, K, N] for decode step operations
     """
-    # No attention block means no heads to group; see multihead_decoder_gemm.
-    if not num_heads:
-        kv_heads = kv_heads or 1
-    elif kv_heads is None:
-        kv_heads = num_heads
     assert num_heads % kv_heads == 0, "num_heads must be divisible by kv_heads"
     head_dim, q_size, kv_size = attention_dim_sizes(
         d_model,
@@ -1265,89 +545,36 @@ def autoregressive_decoder_gemm(self, batch_size, current_seq_len, d_model, num_
     )
     shared_heads = num_heads // kv_heads
     gemms = OrderedDict()
-    attention_type = str(getattr(self, "attention_type", "mha")).lower()
-    run_type = str(
-        getattr(self, "run_type", getattr(getattr(self, "model", None), "run_type", "training"))
-    ).lower()
 
     # Decode-specific GEMM shapes with KV-cache handling (always enabled)
-    if attention_type == "mla" and run_type == "inference":
-        runtime_ops = mla_decode_runtime_op_shapes(
-            batch_size=batch_size,
-            query_seq_len=1,
-            hidden_dim=d_model,
-            num_heads=num_heads,
-            q_lora_rank=self.q_lora_rank,
-            kv_lora_rank=self.kv_lora_rank,
-            qk_nope_head_dim=self.qk_nope_head_dim,
-            qk_rope_head_dim=self.qk_rope_head_dim,
-            v_head_dim=self.v_head_dim,
-        )
-        gemms.update(runtime_ops)
-        proxy_sizes = mla_decode_runtime_proxy_sizes(
-            num_heads,
-            self.q_lora_rank,
-            self.kv_lora_rank,
-            self.qk_nope_head_dim,
-            self.qk_rope_head_dim,
-            self.v_head_dim,
-        )
-        gemms["qkv_proj"] = (batch_size, 1, d_model, proxy_sizes["qkv_output_size"])
-        gemms["attention_score"] = (
-            batch_size * num_heads,
-            1,
-            int(self.kv_lora_rank) + int(self.qk_rope_head_dim),
-            current_seq_len,
-        )
-        gemms["attention_output"] = (
-            batch_size * num_heads,
-            1,
-            current_seq_len,
-            proxy_sizes["attention_output_size"],
-        )
-        gemms["output_proj"] = (
-            batch_size,
-            1,
-            proxy_sizes["output_proj_input_size"],
-            d_model,
-        )
-    else:
-        # QKV Projection: Only the new token (seq_len = 1)
-        gemms["qkv_proj"] = (batch_size, 1, d_model, q_size + 2 * kv_size)
 
-        # Attention Score: Q(new) @ K(cached+new)
-        gemms["attention_score"] = (
-            batch_size * kv_heads,
-            1 * shared_heads,
-            head_dim,
-            current_seq_len,
-        )
+    # QKV Projection: Only the new token (seq_len = 1)
+    gemms["qkv_proj"] = (batch_size, 1, d_model, q_size + 2 * kv_size)
 
-        # Attention Output: attention_weights @ V(cached+new)
-        gemms["attention_output"] = (
-            batch_size * kv_heads,
-            1 * shared_heads,
-            current_seq_len,
-            head_dim,
-        )
+    # Attention Score: Q(new) @ K(cached+new)
+    gemms["attention_score"] = (
+        batch_size * kv_heads,
+        1 * shared_heads,      # query positions handled per KV head
+        head_dim,
+        current_seq_len,      # key seq_len (grows with decode steps)
+    )
+
+    # Attention Output: attention_weights @ V(cached+new)
+    gemms["attention_output"] = (
+        batch_size * kv_heads,
+        1 * shared_heads,      # output positions handled per KV head
+        current_seq_len,      # attention weight dim (grows with decode)
+        head_dim,
+    )
 
     # === POST-ATTENTION LAYERS (same regardless of cache) ===
 
     # Output projection & FFNs only process the new token
-    if not (attention_type == "mla" and run_type == "inference"):
-        gemms["output_proj"] = (batch_size, 1, q_size, d_model)
-    projected_dim = (
-        2 * intermediate_size
-        if uses_gated_mlp(model_type, swiglu_mlp=getattr(self, "swiglu_mlp", False))
-        else intermediate_size
-    )
+    gemms["output_proj"] = (batch_size, 1, q_size, d_model)
+    projected_dim = 2 * intermediate_size if is_llama_style(model_type) else intermediate_size
     if self.use_moe:
         moe_intermediate = int(getattr(self, "moe_intermediate_size", intermediate_size))
-        projected_dim = (
-            2 * moe_intermediate
-            if uses_gated_mlp(model_type, swiglu_mlp=getattr(self, "swiglu_mlp", False))
-            else moe_intermediate
-        )
+        projected_dim = 2 * moe_intermediate if is_llama_style(model_type) else moe_intermediate
         # MoE GEMM shapes use token-owner dimensions; dispatch/combine modeled separately.
         gemms["ffn1"] = (batch_size, 1, d_model, projected_dim)
         gemms["ffn2"] = (batch_size, 1, moe_intermediate, d_model)
@@ -1379,14 +606,6 @@ def process_decode_gemm_shapes(
 
     Integrates with existing RAPID-LLM GEMM processing infrastructure.
     """
-    # Only the GPU recurrent Program bypasses attention GEMM adaptation. CIM
-    # still consumes these shapes before entering its mapped evaluator.
-    if (
-        getattr(getattr(self, "hw_config", None), "device_class", "gpu") != "fws_cim"
-        and getattr(self, "layer_mixers", ())
-        and not any("attention" in kinds for kinds in self.layer_mixers)
-    ):
-        return {}
     # Generate decode GEMM shapes in 4D
     gemm_shapes_4d = autoregressive_decoder_gemm(
         self,
@@ -1401,9 +620,8 @@ def process_decode_gemm_shapes(
     )
 
     processed = OrderedDict()
-    decode_attention_keys = ATTENTION_GEMM_KEYS
     for key, shape in gemm_shapes_4d.items():
-        if key in decode_attention_keys:
+        if key in ATTENTION_GEMM_KEYS:
             # Keep attention GEMMs in 4D for proper computation
             processed[key] = tuple(shape)
         else:

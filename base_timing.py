@@ -120,48 +120,23 @@ class model_LLM:
         self.hidden_dim = exp_config.model_config.hidden_dim
         self.seq_len = exp_config.model_config.seq_len
         self.decode_len = exp_config.model_config.decode_len
-        # A model with no attention block at all (a pure-recurrence stack)
-        # legally has no head count; LLMConfig refuses the attribute by name.
-        # Zero heads is the honest reading, and every attention term downstream
-        # is gated on a layer that declares attention.
-        try:
-            self.num_heads = exp_config.model_config.num_heads
-        except (AttributeError, ValueError, TypeError):
-            self.num_heads = 0
-        try:
-            self.head_dim = getattr(exp_config.model_config, "head_dim", None)
-        except (AttributeError, ValueError, TypeError):
-            self.head_dim = None
+        self.num_heads = exp_config.model_config.num_heads
+        self.head_dim = getattr(exp_config.model_config, "head_dim", None)
         self.tied_embeddings = exp_config.model_config.tied_embeddings
         self.model_type = exp_config.model_config.model_type
         self.intermediate_size = exp_config.model_config.intermediate_size
         self.n_tokens = exp_config.model_config.n_tokens
         self.run_type = exp_config.model_config.run_type
-        self.disable_embedding_unembedding = bool(
-            getattr(exp_config.model_config, "disable_embedding_unembedding", False)
+        self.attention_type = exp_config.model_config.attention.attention_type
+        self.kv_heads = (
+            exp_config.model_config.attention.kv_heads
+            if hasattr(exp_config.model_config.attention, "kv_heads")
+            else None
         )
-        # A pure-recurrence stack carries no attention block at all, so every
-        # attention knob below is absent rather than defaulted. Reading them as
-        # None keeps the attention laws switched off for a model that declares
-        # no attention layer, which is the honest reading.
-        attention = getattr(exp_config.model_config, "attention", None)
-        self.attention_type = getattr(attention, "attention_type", None)
-        self.kv_heads = getattr(attention, "kv_heads", None)
-        self.use_flashattention = getattr(attention, "use_flashattention", False)
-        self.attention_tile_size = getattr(attention, "attention_tile_size", None)
-        self.kv_lora_rank = getattr(exp_config.model_config.attention, "kv_lora_rank", None)
-        self.q_lora_rank = getattr(exp_config.model_config.attention, "q_lora_rank", None)
-        self.qk_nope_head_dim = getattr(exp_config.model_config.attention, "qk_nope_head_dim", None)
-        self.qk_rope_head_dim = getattr(exp_config.model_config.attention, "qk_rope_head_dim", None)
-        self.v_head_dim = getattr(exp_config.model_config.attention, "v_head_dim", None)
-        self.image_size = getattr(exp_config.model_config, "image_size", None)
-        self.patch_size = getattr(exp_config.model_config, "patch_size", None)
-        self.in_chans = getattr(exp_config.model_config, "in_chans", 3)
-        self.num_classes = getattr(exp_config.model_config, "num_classes", 0)
-        self.num_prefix_tokens = getattr(exp_config.model_config, "num_prefix_tokens", 0)
-        self.num_patches = getattr(exp_config.model_config, "num_patches", 0)
-        self.patch_dim = getattr(exp_config.model_config, "patch_dim", 0)
-        self.swiglu_mlp = getattr(exp_config.model_config, "swiglu_mlp", False)
+        self.use_flashattention = getattr(exp_config.model_config.attention, "use_flashattention", False)
+        self.attention_tile_size = getattr(exp_config.model_config.attention, "attention_tile_size", None)
+        self.attention_window = getattr(exp_config.model_config.attention, "window", None)
+        self.layer_block_kinds = list(getattr(exp_config.model_config, "layer_block_kinds", []))
 
         self.moe_num_experts = int(getattr(exp_config.model_config, "num_experts", 1))
         self.moe_top_k = int(getattr(exp_config.model_config, "top_k", 1))
@@ -169,16 +144,9 @@ class model_LLM:
             getattr(exp_config.model_config, "moe_intermediate_size", self.intermediate_size)
         )
         self.n_shared_experts = int(getattr(exp_config.model_config, "n_shared_experts", 0))
-        self.expert_imbalance_factor = float(
-            getattr(exp_config.model_config, "expert_imbalance_factor", 1.0)
-        )
         self.moe_layer_freq = int(getattr(exp_config.model_config, "moe_layer_freq", 1))
         self.first_k_dense_replace = int(getattr(exp_config.model_config, "first_k_dense_replace", 0))
         self.moe_layer_mask = list(getattr(exp_config.model_config, "moe_layer_mask", []))
-        self.layer_mixers = exp_config.model_config.layer_mixers
-        self.layer_plan = exp_config.model_config.layer_plan
-        self.ssm = exp_config.model_config.ssm
-        self.ffn_per_layer = exp_config.model_config.ffn_per_layer
         self.use_moe = bool(getattr(exp_config.model_config, "use_moe", False))
 
         inference_cfg = getattr(exp_config, "inference_config", None)
@@ -254,14 +222,7 @@ class NetworkModel:
         network_bytes = float(math.ceil(size_bytes))
         local_bytes_int = int(math.ceil(local_bytes)) if local_bytes else 0
 
-        # PIPELINE is our point-to-point primitive. Even in Astra-backed modes we
-        # time the direct helper analytically here, because the fast Astra
-        # collective shortcut is designed for collectives and can fail on tiny
-        # 2-rank p2p cases. Full hierarchical execution still models these
-        # transfers through explicit SEND/RECV nodes in the generated ET.
-        if kind == CollectiveType.PIPELINE:
-            network_time = self._analytical_point_to_point(network_bytes, ib, ll)
-        elif self._astra_policy in {"hybrid", "full"}:
+        if self._astra_policy in {"hybrid", "full"}:
             if kind in collective_ops or kind == CollectiveType.PIPELINE:
                 # Pipeline uses 2 NPUs for point-to-point, others use part
                 npus = 2 if kind == CollectiveType.PIPELINE else part
@@ -325,14 +286,6 @@ class NetworkModel:
             0,
             int(math.ceil(2 * size_bytes / participants)),
             name=f"{label}-mem",
-            # BUG_LEDGER 16c — PINNED at level 0, not endorsed. This reached
-            # level 0 by omission before `roofline` required the level; stating
-            # it keeps behavior identical and makes the question visible. A ring
-            # hop's chunk is `size/participants`, which for a gradient buffer is
-            # HBM-resident, so DRAM is the likely right answer — but this term
-            # is inside EVERY analytical collective, so moving it needs its own
-            # review and delta table.
-            mem_level=0,
         )
         data_transfer = ((per_rank / ib) + mem_access + ll) * 2 * (participants - 1)
         prep_comp = per_rank
@@ -340,7 +293,7 @@ class NetworkModel:
 
         # NOTE: removed overhead because it made it impossible to eliminate network effects even with inf bandwidth and zero latency
         data_prep = (
-            self._roofline(prep_comp, prep_mem, name=f"{label}-prep", mem_level=0)  # + self.O  (16c)
+            self._roofline(prep_comp, prep_mem, name=f"{label}-prep") # + self.O
         ) * (participants - 1)
         return data_transfer + data_prep
 
@@ -352,20 +305,12 @@ class NetworkModel:
             0,
             int(math.ceil(2 * size_bytes / participants)),
             name=f"{label}-mem",
-            # BUG_LEDGER 16c — PINNED at level 0, not endorsed. This reached
-            # level 0 by omission before `roofline` required the level; stating
-            # it keeps behavior identical and makes the question visible. A ring
-            # hop's chunk is `size/participants`, which for a gradient buffer is
-            # HBM-resident, so DRAM is the likely right answer — but this term
-            # is inside EVERY analytical collective, so moving it needs its own
-            # review and delta table.
-            mem_level=0,
         )
         data_transfer = ((per_rank / ib) + mem_access + ll) * (participants - 1)
         prep_comp = per_rank
         prep_mem = int(math.ceil(3 * size_bytes / participants))
         data_prep = (
-            self._roofline(prep_comp, prep_mem, name=f"{label}-prep", mem_level=0) + self.O  # 16c
+            self._roofline(prep_comp, prep_mem, name=f"{label}-prep") + self.O
         ) * (participants - 1)
         return data_transfer + data_prep
 
@@ -376,14 +321,6 @@ class NetworkModel:
             0,
             int(math.ceil(2 * size_bytes / participants)),
             name=f"{label}-mem",
-            # BUG_LEDGER 16c — PINNED at level 0, not endorsed. This reached
-            # level 0 by omission before `roofline` required the level; stating
-            # it keeps behavior identical and makes the question visible. A ring
-            # hop's chunk is `size/participants`, which for a gradient buffer is
-            # HBM-resident, so DRAM is the likely right answer — but this term
-            # is inside EVERY analytical collective, so moving it needs its own
-            # review and delta table.
-            mem_level=0,
         )
         data_transfer = ((size_bytes / ib) + mem_access + ll) * (participants - 1)
         return data_transfer
@@ -414,19 +351,17 @@ class TimeCalculation:
         self.zero_stage = getattr(hw_config.sw_config, "dp_zero_stage", 0)
         self.full_recomputation = getattr(hw_config.sw_config, "full_recomputation", False)
         self.dp_microbatch = getattr(hw_config.sw_config, "dp_microbatch", "every_mb")
-        self.pipeline_interleave = int(getattr(hw_config.sw_config, "pipeline_interleave", 1) or 1)
         self.grad_acc_overhead = float(getattr(hw_config.sw_config, "grad_acc_overhead", 0.0) or 0.0)
         self.attached = True
 
         run_type = "training"
-        if str(mode).upper() in {"LLM", "VIT"}:
+        if str(mode).upper() == "LLM":
             model_cfg = getattr(model_config, "model_config", None)
             run_type = str(getattr(model_cfg, "run_type", "training")).lower()
         self.run_type = run_type
 
         axis_sizes = _active_axis_sizes(hw_config, run_type)
         setattr(hw_config, "active_parallelism", dict(axis_sizes))
-        setattr(hw_config, "active_run_type", run_type)
         refreshed_layout = _refresh_network_layout(hw_config, axis_sizes)
         if refreshed_layout is not None:
             hw_config.network_layout = refreshed_layout
@@ -437,21 +372,6 @@ class TimeCalculation:
         self.th = self.core.get_throughput()
         self.FMA_dims = self.core.FMA_dims  # (FMA_x, FMA_y)
         self.dataflow = self.core.dataflow
-
-        # Extended-roofline GEMM backend; replaces per-GEMM kernel time only.
-        # The native tile model below still selects tiles, counts memory
-        # accesses, and prices ops the backend declines (skinny GEMV, non-bf16).
-        # For device_class fws_cim it is skipped entirely: it TypeErrors on the
-        # stub tech_param's missing GPU fields and must never price CIM runs
-        # (including big act-GEMMs under cim.fabric.model: gpu_native) against
-        # A100-latency constants. The getattr guard at the get_gemm_time
-        # consumer keeps None safe.
-        self._device_class = str(getattr(hw_config, "device_class", "gpu")).lower()
-        if self._device_class == "fws_cim":
-            self._extended_gemm_backend = None
-        else:
-            import extended_timing
-            self._extended_gemm_backend = extended_timing.create(hw_config)
 
         self.memory_hierarchy = MemoryHierarchy(hw_config, core=self.core)
         self.num_levels = self.memory_hierarchy.num_levels
@@ -512,12 +432,6 @@ class TimeCalculation:
 
         model_class = self.get_model_class(mode)
         self.model = model_class(model_config)
-        #: The PARSED model config the wrapper above was flattened from. The
-        #: wrapper drops the block-typed schema (model_param.ssm /
-        #: linear_attention / short_conv / attention.window), which the QIF
-        #: mapper and evaluator read, so the source object is kept beside it.
-        #: Nothing reads this on any GPU path; it moves no number.
-        self.model_source_config = getattr(model_config, "model_config", model_config)
 
         if mode == "GEMM":
             self.M = self.model.M
@@ -525,7 +439,7 @@ class TimeCalculation:
             self.N = self.model.N
             self.gemm_shard_axis = self.model.gemm_shard_axis
 
-        if str(mode).upper() in {"LLM", "VIT"}:
+        if mode == "LLM":
             self.global_batch_size = self.model.global_batch_size
             self.gradient_accumulation_steps = self.model.gradient_accumulation_steps
             self.batch_size = self.global_batch_size // self.gradient_accumulation_steps
@@ -533,20 +447,11 @@ class TimeCalculation:
             self.num_layers = self.model.num_layers
             self.hidden_dim = self.model.hidden_dim
             self.seq_len = self.model.seq_len
-            # A pure-recurrence stack declares no attention block, so it has
-            # no heads and no head dim: 0, not a division by zero.
-            try:
-                self.num_heads = self.model.num_heads
-            except (AttributeError, ValueError, TypeError):
-                self.num_heads = 0
-            try:
-                declared_head_dim = getattr(self.model, "head_dim", None)
-            except (AttributeError, ValueError, TypeError):
-                declared_head_dim = None
+            self.num_heads = self.model.num_heads
             self.head_dim = (
-                int(declared_head_dim)
-                if declared_head_dim is not None
-                else (self.hidden_dim // self.num_heads if self.num_heads else 0)
+                int(self.model.head_dim)
+                if getattr(self.model, "head_dim", None) is not None
+                else self.hidden_dim // self.num_heads
             )
             self.intermediate_size = self.model.intermediate_size
             self.n_tokens = self.model.n_tokens
@@ -560,19 +465,8 @@ class TimeCalculation:
             self.flash_attention = getattr(self.model, "use_flashattention", False)
             self.kv_heads = self.model.kv_heads if hasattr(self.model, "kv_heads") else self.num_heads
             self.attention_tile_size = getattr(self.model, "attention_tile_size", None)
-            self.kv_lora_rank = getattr(self.model, "kv_lora_rank", None)
-            self.q_lora_rank = getattr(self.model, "q_lora_rank", None)
-            self.qk_nope_head_dim = getattr(self.model, "qk_nope_head_dim", None)
-            self.qk_rope_head_dim = getattr(self.model, "qk_rope_head_dim", None)
-            self.v_head_dim = getattr(self.model, "v_head_dim", None)
-            self.image_size = getattr(self.model, "image_size", None)
-            self.patch_size = getattr(self.model, "patch_size", None)
-            self.in_chans = getattr(self.model, "in_chans", 3)
-            self.num_classes = getattr(self.model, "num_classes", 0)
-            self.num_prefix_tokens = getattr(self.model, "num_prefix_tokens", 0)
-            self.num_patches = getattr(self.model, "num_patches", 0)
-            self.patch_dim = getattr(self.model, "patch_dim", 0)
-            self.swiglu_mlp = getattr(self.model, "swiglu_mlp", False)
+            self.attention_window = getattr(self.model, "attention_window", None)
+            self.layer_block_kinds = list(getattr(self.model, "layer_block_kinds", []))
             raw_num_experts = getattr(self.model, "moe_num_experts", 1)
             raw_top_k = getattr(self.model, "moe_top_k", 1)
             self.moe_num_experts = max(1, int(raw_num_experts))
@@ -581,32 +475,11 @@ class TimeCalculation:
                 getattr(self.model, "moe_intermediate_size", self.intermediate_size)
             )
             self.n_shared_experts = int(getattr(self.model, "n_shared_experts", 0))
-            self.expert_imbalance_factor = float(
-                getattr(self.model, "expert_imbalance_factor", 1.0)
-            )
             self.moe_layer_freq = int(getattr(self.model, "moe_layer_freq", 1))
             self.first_k_dense_replace = int(getattr(self.model, "first_k_dense_replace", 0))
             self.moe_layer_mask = list(getattr(self.model, "moe_layer_mask", []))
-            self.layer_mixers = self.model.layer_mixers
-            self.layer_plan = self.model.layer_plan
-            self.ssm = self.model.ssm
-            self.ffn_per_layer = self.model.ffn_per_layer
             self.use_moe = bool(getattr(self.model, "use_moe", False))
             self.num_moe_layers = sum(self.moe_layer_mask)
-
-        # FWS-CIM device model (single source of truth for the analog/fabric
-        # laws; see cim_timing.py). None keeps every GPU path bit-identical.
-        # Built last: CimModelParams duck-types the model dims set above.
-        self.cim_model = None
-        if self._device_class == "fws_cim":
-            if str(mode).upper() not in {"LLM", "VIT"}:
-                raise ValueError(
-                    "device_class: fws_cim supports only transformer (LLM or ViT) "
-                    f"inference; mode {mode!r} has no model dims to map onto "
-                    "analog arrays."
-                )
-            from cim_timing import CimDeviceModel
-            self.cim_model = CimDeviceModel(hw_config, self)
 
 
     def _derive_num_workers(self, hw_config) -> int:
@@ -634,10 +507,13 @@ class TimeCalculation:
         sch = getattr(hw_config, "sch_config", None)
         if sch is None:
             return 1
-        axis_sizes = _active_axis_sizes(hw_config, getattr(self, "run_type", "training"))
-        total = 1
-        for axis in ("dp", "pp", "tp", "cp", "ep"):
-            total *= max(1, int(axis_sizes.get(axis, 1) or 1))
+        total = (
+            max(1, int(sch.train.dp))
+            * max(1, int(sch.train.ep))
+            * max(1, int(sch.pp))
+            * max(1, int(sch.tp))
+            * max(1, int(sch.cp))
+        )
         return max(1, total)
    
 
@@ -646,45 +522,19 @@ class TimeCalculation:
         model_classes = {
             "GEMM": model_GEMM,
             "LLM": model_LLM,
-            "VIT": model_LLM,
         }
-        key = str(model_type).upper()
-        if key not in model_classes:
+        if model_type not in model_classes:
             raise ValueError(f"Unsupported model type: {model_type}")
-        return model_classes[key]
+        return model_classes[model_type]
 
     def roofline(self, flop, mem_access_, name="", util=1, info=False, mem_level=None, flashattn_enable=False):
-        """Roofline time for one operation.
+        # print("Roofline: entered {}".format(name))
 
-        ``mem_access_`` is either a LIST of per-level byte counts, ordered
-        ``(L0, L1, L2, DRAM)`` — in which case every level is evaluated and the
-        slowest wins — or a SCALAR, meaning "this many bytes at ONE level".
-
-        **A scalar requires ``mem_level``** (BUG_LEDGER 16). It used to default
-        to level 0, silently pricing the operation against the REGISTER FILE:
-        a one-element list has length 1, so the multi-level branch evaluated
-        ``mem_layer[0]`` alone. That is why ``grad_clipping`` — a full sweep of
-        every gradient in the model — measured 0.21 % of the ``apply_grad`` term
-        it sits beside: not because it went compute-bound, but because it went
-        MEMORY-bound against ~134 TB/s instead of ~0.8 TB/s.
-
-        Requiring the level surfaced FIVE callers that had been reaching level 0
-        by omission, three of them inside the analytical collective model
-        (``_analytical_all_reduce`` / ``_reduce_scatter`` / ``_all_gather``).
-        Only ``grad_clipping`` was moved; the rest are pinned at their existing
-        level with a citation, because changing them moves every collective or
-        every GEMM in the model and each deserves its own review.
-        """
         # Parse mem_access_ into consistent format
-        if isinstance(mem_access_, (int, float)):
+        if isinstance(mem_access_, int):
+            mem_access = [mem_access_]
+        elif isinstance(mem_access_, float):
             mem_access = [int(mem_access_)]
-            if mem_level is None:
-                raise ValueError(
-                    f"roofline({name!r}): a scalar mem_access needs an explicit "
-                    f"mem_level (0 = fastest .. {self.num_levels - 1} = DRAM). "
-                    "Pass mem_level=self.num_levels-1 for anything that streams "
-                    "a full tensor from memory."
-                )
         elif isinstance(mem_access_, list):
             mem_access = mem_access_
         else:
@@ -734,23 +584,8 @@ class TimeCalculation:
         # print("Roofline: exited {}".format(name))
         return max_time
     
-    def get_gemm_time(self, dim1, dim2, dim3, name="",
+    def get_gemm_time(self, dim1, dim2, dim3, name="", 
                     flashattn_enable=False, disable_overhead=False, read_bytes_l2=0, write_bytes_l2=0, original=False):
-        # FWS-CIM early branch: closed-form device laws price the op BEFORE the
-        # tile enumeration below (the tile loop, not the backend seam, is what
-        # requires the 4-level GPU machinery). price_gemm returning None means
-        # fall through to the native path (attention under fabric gpu_native).
-        # The stub tile dims / zero mem_access never reach a roofline call —
-        # this branch returns first — so the zero-last-level sys.exit trap in
-        # roofline() cannot fire from here.
-        cim_model = getattr(self, "cim_model", None)
-        if cim_model is not None:
-            cim_time = cim_model.price_gemm(name, dim1, dim2, dim3, self)
-            if cim_time is not None:
-                if not disable_overhead:
-                    cim_time = cim_time + self.O
-                return cim_time, 0, ((1, 1, 1), (1, 1, 1), (1, 1, 1)), (0, 0, 0, 0)
-
         # Streaming best selection to avoid building large dicts
         best_time = float("inf")
         best_choice = None  # type: Optional[tuple]
@@ -836,21 +671,6 @@ class TimeCalculation:
         # 2 -> inner 'n' (activation stationary)
         best_inner_code = best_choice[0]  # type: ignore[index]
         best_tile_dims = best_choice[1]  # type: ignore[index]
-
-        # Extended-roofline backend (extended_timing.py): replace the kernel
-        # time only. Tile choice and memory-access accounting above stay
-        # native. RAPID's core.util is applied as a residual global scale;
-        # launch overhead is added exactly as in the native path (the backend
-        # runs with zero fixed overhead).
-        backend = getattr(self, "_extended_gemm_backend", None)
-        if backend is not None and not flashattn_enable:
-            latency = backend.gemm_latency_s(dim1, dim2, dim3, self.precision_bytes)
-            if latency is not None:
-                util = max(float(getattr(self.core, "util", 1.0) or 1.0), 1e-9)
-                best_time = latency / util
-                if not disable_overhead:
-                    best_time = best_time + self.O
-
         return best_time, best_inner_code, best_tile_dims, mem_access #, best_rw_access
     
     def get_tile_size(self, lid):
@@ -1100,17 +920,8 @@ class TimeCalculation:
         # 2: 2 memory accesses for operands with one input and one output
         # 1: 5/4 non-linearities per gate
 
-        # BUG_LEDGER 16b — level 0 is PINNED here, not endorsed. This call used
-        # to reach level 0 by omission (see `roofline`); the level is now stated
-        # so the behavior is unchanged and the question is visible. A GEMM
-        # epilogue plausibly does run out of fast memory while the output tile
-        # is hot, which is why this one is not moved to DRAM along with
-        # `grad_clipping` — but `point_mem` scales with the FULL m*n output, so
-        # for a large GEMM it cannot all be register-resident. Settling it moves
-        # every GEMM in the model, so it needs its own review and delta table.
         point_time = (
-            self.roofline(point_flop, point_mem, name=f"pointwise_{name}", mem_level=0)
-            + 5 * self.O
+            self.roofline(point_flop, point_mem, name=f"pointwise_{name}") + 5 * self.O
         )
 
         if self.debug:
@@ -1127,26 +938,7 @@ class TimeCalculation:
     # Reduction and all-gather time estimation
 
     def grad_clipping(self, num_params: int) -> float:
-        """Gradient clipping (L2 norm + scale) cost.
-
-        BUG_LEDGER 16. This priced a sweep of EVERY gradient in the model
-        against ``mem_layer[0]`` — the register file — because it omitted
-        ``mem_level`` and ``roofline`` defaulted a scalar to level 0.
-
-        It came out MEMORY-bound there, not compute-bound: ``comp_int`` is
-        ``4n / (2*precision.gradients*n)`` = 0.5, against an L0 inflection of
-        ``th/bw0`` = 2.32 on ``a100_80GB_korthikanti``, so ``roofline`` took the
-        memory branch and charged 8 B/param at ~134 TB/s register bandwidth.
-        The measured share was **0.8442 us of a 399.2401 us apply-grad call =
-        0.2115 %** — which is the memory-bound answer; a genuinely compute-bound
-        term would have been 4.65x smaller still. The share is config-specific.
-
-        The gradient buffer is DRAM-resident by construction, so the traffic is
-        charged at the last level like every other full-tensor sweep. Both terms
-        are then memory-bound at the same bandwidth, so this adds exactly
-        ``2*precision.gradients / (read+write bytes per param)`` = **+33.3 %**
-        to ``apply_grad`` at this config.
-        """
+        """Gradient clipping (L2 norm + scale) cost."""
         norm_comp = num_params * 2  # square + sum
         clip_comp = num_params * 2  # scale + divide
         clip_mem = num_params * 2 * self.precision.gradients  # read + write
@@ -1154,12 +946,7 @@ class TimeCalculation:
         gradclip_mem = clip_mem
         gradclip_comp = norm_comp + clip_comp
 
-        return self.roofline(
-            gradclip_comp,
-            gradclip_mem,
-            name="pointwise-grad-clipping",
-            mem_level=self.num_levels - 1,
-        )
+        return self.roofline(gradclip_comp, gradclip_mem, name="pointwise-grad-clipping")
 
     def apply_grad(self, num_params: int) -> float:
         """Approximate optimizer update cost (Adam/AdamW-style) per parameter tensor."""

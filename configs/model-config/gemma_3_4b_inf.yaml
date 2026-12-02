@@ -45,10 +45,10 @@ model_param:
   tied_embeddings: true   # Gemma 3 ties the text embedding to the lm_head
   model_id: "gemma_3_4b"
   model_type: "llama"     # PRICING CARRIER: the gated MLP is the llama stage shape
-  global_batch_size: 4
+  global_batch_size: 16
   gradient_accumulation_steps: 1
-  seq_len: 2048
-  decode_len: 256
+  seq_len: 8320
+  decode_len: 128
   hidden_dim: 2560
   attention:
     attention_type: "gqa"
@@ -57,7 +57,7 @@ model_param:
     head_dim: 256  # HF head_dim; NOT hidden_dim/num_heads (2560/8 = 320)
     use_flashattention: false
     window:
-      window_size: 1024        # HF sliding_window
+      window_size: 1000000        # HF sliding_window
       local_global_interval: 6 # HF sliding_window_pattern: 5 local then 1 global
       last_layer_global: false # Gemma 3 has no "last layer always global" rule
   moe:
